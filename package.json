@@ -1,0 +1,32 @@
+{
+  "name": "ym-memory",
+  "version": "1.0.0-beta.1",
+  "private": true,
+  "description": "Carbon Memory (YM-memory) 1.0.0-beta.1: local-first personal long-term memory system for Codex and Antigravity (Pure 5+1, dual SQLite, offline Dashboard v5, autonomous formal & final learning)",
+  "type": "module",
+  "bin": {
+    "ym": "./ym-memory.mjs"
+  },
+  "exports": {
+    ".": "./src/index.mjs"
+  },
+  "engines": {
+    "node": ">=22.15.0"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "export:public": "node scripts/export-public-release.mjs",
+    "mcp": "node ym-memory.mjs mcp",
+    "doctor": "node ym-memory.mjs cli doctor",
+    "test": "node ym-memory.mjs cli materialize && node ym-memory.mjs cli doctor"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/YM-XH/carbon-memory.git"
+  },
+  "homepage": "https://github.com/YM-XH/carbon-memory#readme"
+}

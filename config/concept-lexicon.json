@@ -1,0 +1,133 @@
+{
+  "schema": "ym-concept-lexicon-v1",
+  "updatedAt": "1970-01-01T00:00:00.000Z",
+  "concepts": [
+    {
+      "id": "gpu-oom-tiling",
+      "colloquial": [
+        "显存爆了",
+        "显存不够",
+        "爆显存",
+        "内存溢出",
+        "显卡扛不住",
+        "跑着跑着炸了",
+        "卡死崩了"
+      ],
+      "terms": [
+        "OOM",
+        "VRAM",
+        "8GB",
+        "tiling",
+        "分块",
+        "显存驻留",
+        "sample block",
+        "center block",
+        "batch"
+      ]
+    },
+    {
+      "id": "gpu-slow-speed",
+      "colloquial": [
+        "越跑越慢",
+        "突然变慢",
+        "比以前慢",
+        "比CPU还慢",
+        "速度慢",
+        "加速没用",
+        "没变快",
+        "耗时暴涨"
+      ],
+      "terms": [
+        "CUDA",
+        "bottleneck",
+        "latency",
+        "throughput",
+        "kernel",
+        "GPU",
+        "CPU"
+      ]
+    },
+    {
+      "id": "latex-figures-paper",
+      "colloquial": [
+        "图太丑",
+        "坐标轴歪了",
+        "纵轴文字",
+        "论文排版",
+        "审稿意见",
+        "公式编号",
+        "编译报错"
+      ],
+      "terms": [
+        "LaTeX",
+        "ylabel",
+        "subfigure",
+        "caption",
+        "审稿",
+        "proof",
+        "convergence"
+      ]
+    },
+    {
+      "id": "memory-retrieval-failure",
+      "colloquial": [
+        "搜不到",
+        "记不住",
+        "老毛病又犯了",
+        "说过不要了还推荐",
+        "乱推荐",
+        "答非所问",
+        "忘了进度"
+      ],
+      "terms": [
+        "memory_search",
+        "memory_feedback",
+        "revoked",
+        "refutes",
+        "aliases",
+        "task_context",
+        "useState",
+        "Recall@3"
+      ]
+    },
+    {
+      "id": "sync-conflict-crash",
+      "colloquial": [
+        "云盘冲突",
+        "同步乱了",
+        "断电丢数据",
+        "重发扣双倍钱",
+        "重复扣费",
+        "数据库锁死"
+      ],
+      "terms": [
+        "quarantine",
+        "WAL",
+        "dispatched_unconfirmed",
+        "version_conflict",
+        "SQLite",
+        "snapshot",
+        "lease"
+      ]
+    },
+    {
+      "id": "git-push-sync",
+      "colloquial": [
+        "推不上去",
+        "同步失败",
+        "合并冲突",
+        "提交乱了",
+        "别强推"
+      ],
+      "terms": [
+        "git push",
+        "ff-only",
+        "no-force",
+        "commit",
+        "branch",
+        "worktree",
+        "gitignore"
+      ]
+    }
+  ]
+}

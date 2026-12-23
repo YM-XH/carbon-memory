@@ -1,0 +1,475 @@
+{
+  "type": "object",
+  "properties": {
+    "target_results": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "targetId": {
+            "type": "string"
+          },
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "contributed",
+              "no_change",
+              "insufficient_evidence"
+            ]
+          },
+          "existingRef": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "noChangeReason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "no_durable_value",
+              "new_error",
+              null
+            ]
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "targetId",
+          "outcome",
+          "existingRef",
+          "noChangeReason",
+          "reason"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "operations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "create",
+              "revise",
+              "reinforce",
+              "discard"
+            ]
+          },
+          "localRef": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "targetRef": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sourceIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "publishRequested": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "form": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "memory",
+              "cognition",
+              "skill",
+              null
+            ]
+          },
+          "type": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "knowledge",
+              "experience",
+              "decision",
+              "rule",
+              null
+            ]
+          },
+          "cognitionKind": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "core",
+              "domain",
+              "project",
+              "topic",
+              null
+            ]
+          },
+          "ruleKind": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "preference",
+              "principle",
+              "role",
+              "constraint",
+              null
+            ]
+          },
+          "strength": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "default",
+              "requirement",
+              null
+            ]
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "slugHint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "purpose": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "content": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "contentChanged": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "tags": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "searchAliases": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "applicability": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "memberships": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "basisRefs": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "relations": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "belongs_to",
+                    "depends_on",
+                    "supports",
+                    "supported_by",
+                    "contradicts",
+                    "extends",
+                    "applicable_to",
+                    "supersedes",
+                    "related_to"
+                  ]
+                },
+                "targetRef": {
+                  "type": "string"
+                },
+                "reason": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "type",
+                "targetRef",
+                "reason"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "knowledgeKind": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "concept",
+              "fact",
+              "theory",
+              "method",
+              null
+            ]
+          },
+          "eventAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "outcome": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "success",
+              "failure",
+              "partial",
+              "unknown",
+              null
+            ]
+          },
+          "authorityQuote": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "authorityRef": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "assets": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                },
+                "content": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path",
+                "content"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "addresses": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "object",
+              "properties": {
+                "ref": {
+                  "type": "string"
+                },
+                "reason": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "ref",
+                "reason"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reviewId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "resolution": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "old_error",
+              "new_error",
+              "scope_difference",
+              "changed_conditions",
+              null
+            ]
+          }
+        },
+        "required": [
+          "action",
+          "localRef",
+          "targetRef",
+          "sourceIds",
+          "publishRequested",
+          "form",
+          "type",
+          "cognitionKind",
+          "ruleKind",
+          "strength",
+          "title",
+          "slugHint",
+          "purpose",
+          "content",
+          "contentChanged",
+          "tags",
+          "searchAliases",
+          "applicability",
+          "memberships",
+          "basisRefs",
+          "relations",
+          "knowledgeKind",
+          "eventAt",
+          "outcome",
+          "authorityQuote",
+          "authorityRef",
+          "assets",
+          "addresses",
+          "note",
+          "reason",
+          "reviewId",
+          "resolution"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "review_flags": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "targetRef": {
+            "type": "string"
+          },
+          "flagType": {
+            "type": "string",
+            "enum": [
+              "refutes",
+              "rolled_back",
+              "inconclusive",
+              "version_conflict",
+              "duplicate",
+              "outdated"
+            ]
+          },
+          "evidence": {
+            "type": "string"
+          },
+          "direction": {
+            "type": "string"
+          },
+          "sourceIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "targetRef",
+          "flagType",
+          "evidence",
+          "direction",
+          "sourceIds"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": [
+    "target_results",
+    "operations",
+    "review_flags"
+  ],
+  "additionalProperties": false
+}

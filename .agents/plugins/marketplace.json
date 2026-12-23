@@ -1,0 +1,20 @@
+{
+  "name": "ym-memory-local",
+  "interface": {
+    "displayName": "YM-memory Local"
+  },
+  "plugins": [
+    {
+      "name": "ym-memory-guide",
+      "source": {
+        "source": "local",
+        "path": "./plugins/ym-memory"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

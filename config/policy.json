@@ -1,0 +1,195 @@
+{
+  "schema": "ym-policy-v1",
+  "activeWriterHost": "localhost",
+  "writerEpoch": 1,
+  "policyEpoch": 1,
+  "access": {
+    "defaultLimit": 10,
+    "maxTokensDefault": 2400,
+    "sessionContextMaxChars": 6000
+  },
+  "search": {
+    "rrfK": 60,
+    "recallWeights": {
+      "strong": {
+        "original": 1,
+        "short": 0.75,
+        "alias": 0.55,
+        "concept": 0.45
+      },
+      "weak": {
+        "original": 0.3,
+        "short": 1,
+        "alias": 0.9,
+        "concept": 0.85
+      },
+      "zero": {
+        "original": 0,
+        "short": 1,
+        "alias": 0.95,
+        "concept": 0.9
+      }
+    },
+    "fieldWeights": {
+      "title": 6,
+      "alias": 4.5,
+      "concept": 3.2,
+      "param": 5.5,
+      "tag": 4,
+      "purpose": 2.6,
+      "body": 1
+    },
+    "paramExactBoost": 1.35,
+    "paramConflictPenalty": 0.72,
+    "crossDomainTopCutoff": 3
+  },
+  "models": {
+    "classification": {
+      "profile": "ds"
+    },
+    "prelearning": {
+      "profile": "ds"
+    },
+    "formalLearning": {
+      "profile": "ds"
+    },
+    "finalLearning": {
+      "backend": "auto",
+      "profile": null,
+      "fallbackToWorkModelPack": false
+    }
+  },
+  "privacy": {
+    "sensitivePatterns": [],
+    "defaultCorpusPrivacy": "private"
+  },
+  "customTracks": [],
+  "dreaming": {
+    "enabled": true,
+    "profile": "ds",
+    "sovereignProfile": null,
+    "stage2Backend": "auto",
+    "allowRemote": true,
+    "includeMemoryContext": true,
+    "useFeedbackTriggers": true,
+    "useCollectedWork": true,
+    "singleStageDefault": true,
+    "workModes": [
+      "incremental"
+    ],
+    "workPlatforms": [
+      "codex",
+      "antigravity"
+    ],
+    "trigger": {
+      "thresholdEnabled": true,
+      "scheduleEnabled": true,
+      "retryEnabled": true,
+      "scheduleMode": "interval",
+      "workItems": 3,
+      "feedbackItems": 5,
+      "idleMinutes": 20,
+      "checkMinutes": 15,
+      "dailyAt": "03:00",
+      "maxRunsPerDay": 100,
+      "cooldownMinutes": 60,
+      "maxMaterials": 50,
+      "intervalMinutes": 360,
+      "intervalHours": 6
+    },
+    "collection": {
+      "enabled": true,
+      "checkMinutes": 15,
+      "maxFilesPerRun": 500,
+      "sources": {
+        "codex": {
+          "enabled": true,
+          "home": null
+        },
+        "antigravity": {
+          "enabled": true,
+          "home": null
+        }
+      }
+    },
+    "since": null
+  },
+  "learning": {
+    "triageRuleVer": 3,
+    "classifierBatchSize": 10,
+    "usePrelearningThreshold": 30,
+    "autoPrelearningMinItems": 30,
+    "autoPrelearningLargeVolume": 50,
+    "sessionQuiescenceMinutes": 45,
+    "maxActiveSessionPendingTurns": 15,
+    "sessionConsolidationMaxTurns": 8,
+    "sessionConsolidationMaxTokens": 16000,
+    "draftTtlHours": 720,
+    "reviseMaxShrinkRatio": 0.25,
+    "peerSelectionLimit": 10,
+    "peerSelectionBudgetTokens": 1200,
+    "apecTriggerRatio": 0.55,
+    "pecTriggerRatio": 0.79,
+    "maxRepeatedFailFingerprint": 3,
+    "stallTurnLimit": 2,
+    "maxValidationErrors": 3,
+    "maxToolTurns": 12,
+    "stageConfig": {
+      "classification": {
+        "thinking": "disabled",
+        "reasoningEffort": "none",
+        "maxOutputTokens": 2048,
+        "batchSize": 10
+      },
+      "prelearning": {
+        "thinking": "enabled",
+        "reasoningEffort": "low",
+        "maxOutputTokens": 16384,
+        "multiTargetMaxOutputTokens": 24576,
+        "batchSize": 3
+      },
+      "alias_backfill": {
+        "thinking": "disabled",
+        "reasoningEffort": "none",
+        "maxOutputTokens": 4096,
+        "batchSize": 10
+      },
+      "formal_learning": {
+        "thinking": "enabled",
+        "reasoningEffort": "high",
+        "maxOutputTokens": 16384,
+        "multiTargetMaxOutputTokens": 24576,
+        "batchSize": 2
+      },
+      "feedback_learning": {
+        "thinking": "enabled",
+        "reasoningEffort": "high",
+        "maxOutputTokens": 16384,
+        "batchSize": 2
+      },
+      "sovereign_synthesis": {
+        "thinking": "enabled",
+        "reasoningEffort": "high",
+        "maxOutputTokens": 16384,
+        "batchSize": 1
+      },
+      "timeline_consolidation": {
+        "thinking": "enabled",
+        "reasoningEffort": "high",
+        "maxOutputTokens": 32768,
+        "batchSize": 4
+      },
+      "knowledge_distillation": {
+        "thinking": "enabled",
+        "reasoningEffort": "high",
+        "maxOutputTokens": 32768,
+        "batchSize": 4
+      },
+      "session_compaction": {
+        "thinking": "enabled",
+        "reasoningEffort": "low",
+        "maxOutputTokens": 8192
+      }
+    }
+  }
+}

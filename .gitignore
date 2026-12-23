@@ -1,0 +1,13 @@
+node_modules/
+/dist/
+*.log
+tmp/
+corpus/
+/.ym-runtime/
+/.ym-learning*/
+*.sqlite*
+.ym-memory-install/
+/plugins/ym-memory/.mcp.json
+/memory/*/*.tmp
+__pycache__/
+*.py[cod]

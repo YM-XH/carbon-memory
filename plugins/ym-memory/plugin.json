@@ -1,0 +1,20 @@
+{
+  "name": "ym-memory-guide",
+  "version": "1.0.0-beta.1",
+  "description": "Local-first memory system guide for YM-memory: MCP memory retrieval, work-result feedback, API Learner, Dreaming, and human review.",
+  "skills": "./skills/",
+  "extensions": {
+    "com.openai": {
+      "onboardingSkill": "ym-memory-guide",
+      "interface": {
+        "displayName": "YM-memory",
+        "shortDescription": "本地记忆、语料管理、模型与 Dreaming 设置",
+        "category": "Productivity",
+        "capabilities": [
+          "Read",
+          "Write"
+        ]
+      }
+    }
+  }
+}
