@@ -297,7 +297,7 @@ export function exportPublicRelease({
     '/dist/',
     '*.log',
     'tmp/',
-    'corpus/',
+    '/corpus/',
     '/.ym-runtime/',
     '/.ym-learning*/',
     '*.sqlite*',

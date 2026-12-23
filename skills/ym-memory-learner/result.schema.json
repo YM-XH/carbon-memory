@@ -1,13 +1,17 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "YM-memory submit_learning_result schema (v1.0.0-beta.1 / ym-learner-prefix-v0.17-np2)",
   "type": "object",
   "properties": {
     "target_results": {
       "type": "array",
+      "description": "必须覆盖全部锁定目标（如 C1/C2/F1），每个锁定目标恰好一项。",
       "items": {
         "type": "object",
         "properties": {
-          "targetId": {
-            "type": "string"
+          "ref": {
+            "type": "string",
+            "description": "锁定目标的裸短引用（如 \"C1\"、\"F1\"）。"
           },
           "outcome": {
             "type": "string",
@@ -17,42 +21,35 @@
               "insufficient_evidence"
             ]
           },
-          "existingRef": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
           "noChangeReason": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "enum": [
-              "no_durable_value",
-              "new_error",
-              null
-            ]
+            "type": "string",
+            "description": "outcome=\"no_change\" 时填写原因（如 \"no_durable_value\"）。"
           },
-          "reason": {
-            "type": [
-              "string",
-              "null"
-            ]
+          "missingCondition": {
+            "type": "string",
+            "description": "outcome=\"insufficient_evidence\" 时填写缺失的实验/前提条件。"
+          },
+          "relatedEntryId": {
+            "type": "string",
+            "description": "关联的已有永久条目 ID（可选）。"
+          },
+          "wakeTerms": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "后续新语料命中时可唤醒该缺口的关键词。"
           }
         },
         "required": [
-          "targetId",
-          "outcome",
-          "existingRef",
-          "noChangeReason",
-          "reason"
-        ],
-        "additionalProperties": false
+          "ref",
+          "outcome"
+        ]
       }
     },
     "operations": {
       "type": "array",
+      "description": "长期记忆变更提案列表（可为空数组）。",
       "items": {
         "type": "object",
         "properties": {
@@ -61,176 +58,378 @@
             "enum": [
               "create",
               "revise",
+              "patch_revise",
               "reinforce",
-              "discard"
+              "discard",
+              "alias_backfill",
+              "stage_draft"
             ]
           },
-          "localRef": {
-            "type": [
-              "string",
-              "null"
-            ]
+          "tempRef": {
+            "type": "string",
+            "description": "create 时可分配本批临时引用（如 \"N1\"），供同批 memberships/relations 引用。"
           },
           "targetRef": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string",
+            "description": "revise/patch_revise/reinforce/discard/alias_backfill 目标的 M# 短引用（如 \"M1\"）。"
           },
-          "sourceIds": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          },
-          "publishRequested": {
-            "type": [
-              "boolean",
-              "null"
-            ]
+          "id": {
+            "type": "string",
+            "description": "永久条目 ID（kebab-case，如 \"demo-solver-boundary\"）。"
           },
           "form": {
-            "type": [
-              "string",
-              "null"
-            ],
+            "type": "string",
             "enum": [
-              "memory",
               "cognition",
-              "skill",
-              null
+              "memory",
+              "skill"
             ]
           },
           "type": {
-            "type": [
-              "string",
-              "null"
-            ],
+            "type": "string",
             "enum": [
               "knowledge",
               "experience",
               "decision",
               "rule",
-              null
+              "idea"
+            ]
+          },
+          "zone": {
+            "type": "string",
+            "enum": [
+              "self",
+              "project",
+              "knowledge",
+              "idea",
+              "craft"
+            ]
+          },
+          "track": {
+            "type": "string",
+            "maxLength": 48
+          },
+          "projectStatus": {
+            "type": "string",
+            "enum": [
+              "active",
+              "parked",
+              "planned",
+              "done"
+            ]
+          },
+          "currentStage": {
+            "type": "string",
+            "maxLength": 400,
+            "description": "修订 cognition:project 名片时的当前基线 / 态势摘要（已立住的成果与整体水位，避免写成单向线性阶段）。"
+          },
+          "nextStep": {
+            "type": "string",
+            "maxLength": 400,
+            "description": "兼容旧字段（推荐优先使用 openQuestions 记录并行活跃焦点/待决问题；不再强求唯一单线计划）。"
+          },
+          "timelineModule": {
+            "type": "string",
+            "maxLength": 48
+          },
+          "ideaStatus": {
+            "type": "string",
+            "enum": [
+              "incubating",
+              "promoted",
+              "falsified",
+              "parked"
             ]
           },
           "cognitionKind": {
-            "type": [
-              "string",
-              "null"
-            ],
+            "type": "string",
             "enum": [
               "core",
               "domain",
-              "project",
-              "topic",
-              null
+              "project"
+            ]
+          },
+          "knowledgeKind": {
+            "type": "string",
+            "enum": [
+              "theory",
+              "method",
+              "benchmark",
+              "engineering",
+              "fact",
+              "concept"
             ]
           },
           "ruleKind": {
-            "type": [
-              "string",
-              "null"
-            ],
+            "type": "string",
             "enum": [
               "preference",
               "principle",
               "role",
-              "constraint",
-              null
+              "constraint"
             ]
           },
           "strength": {
-            "type": [
-              "string",
-              "null"
-            ],
+            "type": "string",
             "enum": [
               "default",
-              "requirement",
-              null
+              "requirement"
+            ]
+          },
+          "principleScope": {
+            "type": "string",
+            "enum": [
+              "personal",
+              "work"
             ]
           },
           "title": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "slugHint": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string",
+            "description": "精简标题（<=32字，直奔对象+核心结论，禁止行号/提交哈希/测试项数）。"
           },
           "purpose": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string",
+            "description": "一句话摘要与适用场景。"
           },
           "content": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string",
+            "description": "完整 Markdown 正文（create 与普通 revise 必填；仅刷新活跃项目卡 currentStage/openQuestions 时可省略；所有带单位数值严格抄录原文，不自行换算）。"
           },
-          "contentChanged": {
-            "type": [
-              "boolean",
-              "null"
-            ]
+          "summary": {
+            "type": "string",
+            "description": "stage_draft 时的一句话摘要，供跨会话召回待拍板草稿。"
+          },
+          "draftId": {
+            "type": "string",
+            "description": "discard 显式废弃单条 session_drafts 草稿时使用。"
+          },
+          "resolvesDraftIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "create/revise/patch_revise 晋升或 discard 核销的 draft_id 列表。"
+          },
+          "removedHeadings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "revise 显式移除某个旧 ## 二级标题时必填，防止静默删节。"
+          },
+          "patchOps": {
+            "type": "array",
+            "description": "patch_revise 必填：按章节机械修补既有 Markdown 正文（正文字段固定叫 body，勿写成 content）。",
+            "items": {
+              "type": "object",
+              "properties": {
+                "op": {
+                  "type": "string",
+                  "enum": [
+                    "append_section",
+                    "insert_under_heading",
+                    "replace_section",
+                    "delete_section",
+                    "replace_lead"
+                  ]
+                },
+                "heading": {
+                  "type": "string",
+                  "description": "目标二级标题文本（不含或含 ## 前缀均可；replace_lead 可省略）。"
+                },
+                "body": {
+                  "type": "string",
+                  "description": "追加或替换的正文内容（键名固定为 body；delete_section 可省略）。"
+                },
+                "confirmDelete": {
+                  "type": "boolean",
+                  "description": "delete_section 必须显式传 true。"
+                },
+                "reason": {
+                  "type": "string",
+                  "description": "delete_section 必填删除原因。"
+                }
+              },
+              "required": [
+                "op"
+              ]
+            }
           },
           "tags": {
-            "type": [
-              "array",
-              "null"
-            ],
+            "type": "array",
             "items": {
               "type": "string"
             }
+          },
+          "aliases": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "可选正式同义词/缩写（仅用于 knowledge/experience/decision/cognition；rule 与 reinforce 勿填）。"
           },
           "searchAliases": {
-            "type": [
-              "array",
-              "null"
-            ],
+            "type": "array",
             "items": {
               "type": "string"
+            },
+            "description": "旁路口语检索别名，写入 memory/retrieval/aliases.json（用于 knowledge/experience/decision/craft/cognition 的 create/revise/patch_revise/alias_backfill；reinforce 勿填）。"
+          },
+          "parameters": {
+            "type": "object",
+            "description": "绑定参数键值对（如 {\"K\": 500, \"precision\": \"FP64\"}）。"
+          },
+          "claims": {
+            "type": "array",
+            "description": "可选：独立判断单元列表（支持判断级版本延续与精准反例挂载）。",
+            "items": {
+              "type": "object",
+              "properties": {
+                "claimId": {
+                  "type": "string",
+                  "description": "纯小写字母/数字/连字符 kebab-case（勿含小数点或下划线，如 \"spmm-csr2-density-0005\"）。"
+                },
+                "claimKind": {
+                  "type": "string",
+                  "enum": [
+                    "objective_fact",
+                    "user_intent"
+                  ],
+                  "description": "可选：明确区分客观事实与用户意愿；假设或未拆分旧结论留空。"
+                },
+                "statement": {
+                  "type": "string",
+                  "description": "独立可核查的核心陈述。"
+                },
+                "subject": {
+                  "type": "string",
+                  "description": "可选：研究对象或算法名。"
+                },
+                "metric": {
+                  "type": "string",
+                  "description": "可选：指标名。"
+                },
+                "result": {
+                  "type": "string",
+                  "description": "可选：结果数值或字符串。"
+                },
+                "unit": {
+                  "type": "string",
+                  "description": "可选：结果单位。"
+                },
+                "validFrom": {
+                  "type": "string",
+                  "description": "可选：生效起始时间。"
+                },
+                "validTo": {
+                  "type": "string",
+                  "description": "可选：生效截止时间。"
+                },
+                "conditions": {
+                  "type": "object",
+                  "description": "适用条件键值对象。"
+                },
+                "parameters": {
+                  "type": "object",
+                  "description": "该判断绑定的参数键值对象。"
+                },
+                "evidenceRefs": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "space": {
+                        "type": "string"
+                      },
+                      "id": {
+                        "type": "string"
+                      },
+                      "version": {
+                        "type": "string"
+                      },
+                      "ref": {
+                        "type": "string"
+                      },
+                      "part": {
+                        "type": "string"
+                      },
+                      "start": {
+                        "type": "integer"
+                      },
+                      "end": {
+                        "type": "integer"
+                      }
+                    }
+                  }
+                }
+              },
+              "required": [
+                "claimId",
+                "statement"
+              ]
             }
           },
-          "applicability": {
-            "type": [
-              "array",
-              "null"
-            ],
+          "claimLineage": {
+            "type": "array",
+            "description": "存在活跃反例且删并/拆分旧判断时必填，声明每个旧 claimId 的演化去向。",
             "items": {
-              "type": "string"
+              "type": "object",
+              "properties": {
+                "op": {
+                  "type": "string",
+                  "enum": [
+                    "split",
+                    "merge",
+                    "retire"
+                  ],
+                  "description": "演化操作类型。"
+                },
+                "fromClaimId": {
+                  "type": "string",
+                  "description": "旧版判断 ID。"
+                },
+                "toClaimIds": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "新判断 ID 列表。"
+                },
+                "reason": {
+                  "type": "string",
+                  "description": "演化原因说明。"
+                }
+              },
+              "required": [
+                "op",
+                "fromClaimId"
+              ]
             }
           },
           "memberships": {
-            "type": [
-              "array",
-              "null"
-            ],
+            "type": "array",
+            "description": "所属已有正式项目或主题认知（元素必须是对象 {\"space\":\"main\",\"id\":\"<已有ID>\"} 或 {\"ref\":\"M#\"}，勿传裸字符串）。",
             "items": {
-              "type": "string"
-            }
-          },
-          "basisRefs": {
-            "type": [
-              "array",
-              "null"
-            ],
-            "items": {
-              "type": "string"
+              "type": "object",
+              "properties": {
+                "space": {
+                  "type": "string",
+                  "description": "默认 \"main\"。"
+                },
+                "id": {
+                  "type": "string",
+                  "description": "已有认知的永久 ID（如 \"demo-project\" 或 \"domain-core\"）。"
+                },
+                "ref": {
+                  "type": "string",
+                  "description": "或本会话已返回的 M#/N# 短引用。"
+                }
+              }
             }
           },
           "relations": {
-            "type": [
-              "array",
-              "null"
-            ],
+            "type": "array",
+            "description": "语义关系边列表（键名必须用 target 填永久 ID，勿写成 targetId；supports/contradicts/supersedes 必填 reason）。",
             "items": {
               "type": "object",
               "properties": {
@@ -248,188 +447,230 @@
                     "related_to"
                   ]
                 },
+                "target": {
+                  "type": "string",
+                  "description": "目标永久条目 ID（勿写 targetId）。"
+                },
                 "targetRef": {
-                  "type": "string"
+                  "type": "string",
+                  "description": "可选：本会话已返回的 M#/N# 短引用。"
+                },
+                "targetVersion": {
+                  "type": "string",
+                  "description": "可选：目标精确版本哈希。"
                 },
                 "reason": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
+                  "type": "string",
+                  "description": "关系说明（supports/supported_by/contradicts/supersedes 必填）。"
                 }
               },
               "required": [
-                "type",
-                "targetRef",
-                "reason"
-              ],
-              "additionalProperties": false
+                "type"
+              ]
             }
           },
-          "knowledgeKind": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "enum": [
-              "concept",
-              "fact",
-              "theory",
-              "method",
-              null
-            ]
-          },
-          "eventAt": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "outcome": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "enum": [
-              "success",
-              "failure",
-              "partial",
-              "unknown",
-              null
-            ]
-          },
-          "authorityQuote": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "authorityRef": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "assets": {
-            "type": [
-              "array",
-              "null"
-            ],
+          "sourceIds": {
+            "type": "array",
             "items": {
-              "type": "object",
-              "properties": {
-                "path": {
-                  "type": "string"
-                },
-                "content": {
-                  "type": "string"
-                }
-              },
-              "required": [
-                "path",
-                "content"
-              ],
-              "additionalProperties": false
+              "type": "string"
+            },
+            "description": "已完整读取的来源裸短引用列表（如 [\"C1\"] 或 [\"C1\",\"F1\"]，严禁附带 \"/message:...\" 后缀）。"
+          },
+          "directSourceIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "可选：本项断言的直接来源引用（用于严格绑定 eventAt）。"
+          },
+          "auxiliarySourceIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "可选：辅助参考引用（不刷新 eventAt）。"
+          },
+          "dependsOnOpIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "可选：同批前置操作 opId 依赖。"
+          },
+          "opId": {
+            "type": "string"
+          },
+          "majorModification": {
+            "type": "boolean"
+          },
+          "breaksPremise": {
+            "type": "boolean"
+          },
+          "changesCoreDirection": {
+            "type": "boolean"
+          },
+          "reversesConclusion": {
+            "type": "boolean"
+          },
+          "invalidatesClaims": {
+            "type": "array",
+            "items": {
+              "type": "string"
             }
+          },
+          "impactAnalysis": {
+            "type": "string"
+          },
+          "selfKind": {
+            "type": "string",
+            "enum": [
+              "user_stated_fact",
+              "stable_preference",
+              "contextual_preference",
+              "model_inferred",
+              "user_long_term_mandate"
+            ]
+          },
+          "craftKind": {
+            "type": "string",
+            "enum": [
+              "rule",
+              "method",
+              "skill"
+            ]
+          },
+          "openQuestions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "活跃焦点 / 待决问题列表（cognition:project 推荐记录 1–5 条并行耦合点或可回访议题；知识条目记录待证开放问题）。"
+          },
+          "falsifiedReason": {
+            "type": "string"
           },
           "addresses": {
-            "type": [
-              "array",
-              "null"
-            ],
+            "type": "array",
+            "description": "修订存在活跃反例的条目时必填，逐项说明如何处置已读 F# 反例。",
             "items": {
               "type": "object",
               "properties": {
                 "ref": {
+                  "type": "string",
+                  "description": "已读反例裸短引用（如 \"F1\"）。"
+                },
+                "eventId": {
+                  "type": "string"
+                },
+                "feedbackId": {
+                  "type": "string"
+                },
+                "claimId": {
                   "type": "string"
                 },
                 "reason": {
-                  "type": "string"
+                  "type": "string",
+                  "description": "说明修订正文如何实质回应并收窄该反例。"
                 }
               },
               "required": [
-                "ref",
                 "reason"
-              ],
-              "additionalProperties": false
+              ]
             }
           },
-          "note": {
-            "type": [
-              "string",
-              "null"
-            ]
+          "authorityQuote": {
+            "type": "string",
+            "description": "rule/decision/skill/core/supersedes 必填：逐字抄录用户原文中的明确偏好/祈使/决策子句，勿带入旁边的\"先试试/也许/可以吗\"。"
+          },
+          "authorityRef": {
+            "type": "string",
+            "description": "一手用户授权所在的裸短引用（必须是 sourceIds 内的裸短引用如 \"C1\"，严禁附带 \"/message:...\" 后缀）。"
+          },
+          "claimId": {
+            "type": "string",
+            "description": "reinforce 时可选指定的目标 claimId。"
+          },
+          "eventAt": {
+            "type": "string",
+            "description": "type=\"experience\" 时必填事件日期/时间（如 \"2026-12-15\"）。"
+          },
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "success",
+              "failure",
+              "partial",
+              "unknown"
+            ],
+            "description": "type=\"experience\" 时必填结果状态。"
+          },
+          "publishRequested": {
+            "type": "boolean",
+            "description": "是否请求自动发布到正式库。"
+          },
+          "evidence": {
+            "type": "string",
+            "description": "reinforce 推荐字段：说明新增独立支持证据（与 reason 至少填其一）。"
           },
           "reason": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "reviewId": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "resolution": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "enum": [
-              "old_error",
-              "new_error",
-              "scope_difference",
-              "changed_conditions",
-              null
-            ]
+            "type": "string",
+            "description": "discard/revise/reinforce 操作说明（reinforce 时可与 evidence 互换，推荐用 evidence）。"
           }
         },
         "required": [
-          "action",
-          "localRef",
-          "targetRef",
-          "sourceIds",
-          "publishRequested",
-          "form",
-          "type",
-          "cognitionKind",
-          "ruleKind",
-          "strength",
-          "title",
-          "slugHint",
-          "purpose",
-          "content",
-          "contentChanged",
-          "tags",
-          "searchAliases",
-          "applicability",
-          "memberships",
-          "basisRefs",
-          "relations",
-          "knowledgeKind",
-          "eventAt",
-          "outcome",
-          "authorityQuote",
-          "authorityRef",
-          "assets",
-          "addresses",
-          "note",
-          "reason",
-          "reviewId",
-          "resolution"
-        ],
-        "additionalProperties": false
+          "action"
+        ]
+      }
+    },
+    "escalations": {
+      "type": "array",
+      "description": "触及 user_maintained 保护条目或重大修改时移交最终学习的案件列表（无则传空数组 []）。",
+      "items": {
+        "type": "object",
+        "properties": {
+          "escalationKind": {
+            "type": "string",
+            "enum": [
+              "user_maintained_challenge",
+              "major_modification"
+            ]
+          },
+          "sourceIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "targetIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "impactSummary": {
+            "type": "string"
+          },
+          "proposedOps": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "dependencyImpact": {
+            "type": "object"
+          }
+        }
       }
     },
     "review_flags": {
       "type": "array",
+      "description": "发现既有记忆冲突、重复或过时时提交审查标记（无则传空数组 []）。",
       "items": {
         "type": "object",
         "properties": {
           "targetRef": {
-            "type": "string"
+            "type": "string",
+            "description": "既有目标的 M# 短引用。"
           },
           "flagType": {
             "type": "string",
@@ -458,18 +699,13 @@
         "required": [
           "targetRef",
           "flagType",
-          "evidence",
-          "direction",
-          "sourceIds"
-        ],
-        "additionalProperties": false
+          "evidence"
+        ]
       }
     }
   },
   "required": [
     "target_results",
-    "operations",
-    "review_flags"
-  ],
-  "additionalProperties": false
+    "operations"
+  ]
 }

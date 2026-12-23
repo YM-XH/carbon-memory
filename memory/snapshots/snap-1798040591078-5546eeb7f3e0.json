@@ -1,10 +1,10 @@
 {
   "schema": "ym-snapshot-v1",
-  "snapshotId": "snap-1798039920235-2ed50bd2e91d",
+  "snapshotId": "snap-1798040591078-5546eeb7f3e0",
   "parentSnapshotIds": [
     "init"
   ],
-  "commitId": "commit-1798039920235-27cd5c532dc4",
+  "commitId": "commit-1798040591078-eb8bbcce2045",
   "requestId": "starter-init",
   "deviceId": "starter",
   "writerEpoch": 1,
@@ -19,8 +19,8 @@
     },
     "candidate": {},
     "skills": {
-      "ym-memory-learner": "adf22ab63429d09a0d365724adac57906a6b05af83fa63e5dc77d8786933358a"
+      "ym-memory-learner": "e7b97bdbbe922b132bf17370bfeabd015bb028a77a1082fc7dc450aba22aac8e"
     }
   },
-  "createdAt": "2026-12-23T15:32:00.235Z"
+  "createdAt": "2026-12-23T15:43:11.078Z"
 }
