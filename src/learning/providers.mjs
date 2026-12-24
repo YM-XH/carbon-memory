@@ -35,6 +35,7 @@ export const STAGE_MODEL_DEFAULTS = Object.freeze({
   sovereign_synthesis: Object.freeze({ thinking: 'enabled', reasoningEffort: 'high', maxOutputTokens: 16384, batchSize: 1 }),
   timeline_consolidation: Object.freeze({ thinking: 'enabled', reasoningEffort: 'high', maxOutputTokens: 32768, batchSize: 4 }),
   knowledge_distillation: Object.freeze({ thinking: 'enabled', reasoningEffort: 'high', maxOutputTokens: 32768, batchSize: 4 }),
+  final_learning: Object.freeze({ thinking: 'enabled', reasoningEffort: 'high', maxOutputTokens: 32768, batchSize: 1 }),
   session_compaction: Object.freeze({ thinking: 'enabled', reasoningEffort: 'low', maxOutputTokens: 8192, batchSize: 1 }),
 });
 
@@ -258,6 +259,7 @@ export function buildProviderRequestBody({
   profile,
   messages,
   tools = null,
+  toolChoice = null,
   maxOutputTokens = null,
   thinking = null,
   reasoningEffort = null,
@@ -278,6 +280,9 @@ export function buildProviderRequestBody({
 
   if (Array.isArray(tools) && tools.length > 0) {
     body.tools = tools;
+    if (toolChoice) {
+      body.tool_choice = toolChoice;
+    }
   } else if (responseFormat === 'json_object' || (responseFormat !== 'text' && profile.outputMode === 'json')) {
     body.response_format = { type: 'json_object' };
   }
@@ -478,6 +483,7 @@ export async function defaultHttpTransport({
   apiKey,
   messages,
   tools = null,
+  toolChoice = null,
   maxOutputTokens = null,
   thinking = null,
   reasoningEffort = null,
@@ -497,6 +503,7 @@ export async function defaultHttpTransport({
     profile,
     messages,
     tools,
+    toolChoice,
     maxOutputTokens,
     thinking,
     reasoningEffort,

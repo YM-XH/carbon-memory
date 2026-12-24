@@ -1,6 +1,6 @@
 {
   "name": "ym-memory-guide",
-  "version": "1.0.0-beta.1",
+  "version": "1.0.0-beta.2",
   "description": "Local-first memory system guide for YM-memory: MCP memory retrieval, work-result feedback, API Learner, Dreaming, and human review.",
   "skills": "./skills/",
   "extensions": {

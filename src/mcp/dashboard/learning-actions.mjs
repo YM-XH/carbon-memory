@@ -13,7 +13,8 @@ import { triageCorpusRecord } from '../../learning/triage.mjs';
 import { LearningSessionManager } from '../../learning/session-pec.mjs';
 import { LearningUnitRunner } from '../../learning/learning-unit.mjs';
 import { LearningScheduler, reapOrphanedRunningTasks, STAGE2_LEARNING_MODES } from '../../learning/scheduler.mjs';
-import { evaluateDreamingSchedule, evaluateHistoricalBacklogPlan, resolveStage2Backend, writeLastDreamCheck } from '../../learning/dreaming.mjs';
+import { evaluateDreamingSchedule, evaluateFinalLearningSchedule, evaluateHistoricalBacklogPlan, resolveStage2Backend, writeLastDreamCheck } from '../../learning/dreaming.mjs';
+import { buildFinalLearningSystemPrompt } from '../../learning/learner-prompts.mjs';
 import { executeLearnerUnitLoop } from '../../learning/learner-loop.mjs';
 import { readCredentialAsync } from '../../platform/win-powershell.mjs';
 import { LeaseManager } from '../../storage/leases.mjs';
@@ -32,10 +33,12 @@ import {
   rematerializeStaleCase,
   settleFinalLearningPack,
 } from '../../learning/final-learning.mjs';
+import { scanVaultStructuralAnomalies, seedFinalLearningBaseline } from '../../learning/final-radar.mjs';
 import { drainPendingDownstreamRechecks } from '../../governance/downstream-recheck.mjs';
 import {
   computeDistillationFingerprint,
   correlateMaintenanceAuditsWithCorpus,
+  DISTILLATION_SCHEMA_VERSION,
   saveDistillationFingerprint,
 } from '../../governance/evidence-lineage.mjs';
 import {
@@ -810,7 +813,7 @@ export async function runBackgroundLearningTask({
               }
               if (mode === 'knowledge_distillation') {
                 try {
-                  const fp = computeDistillationFingerprint(indexDb, { scope: 'global', subtask: 'domain_distillation' });
+                  const fp = computeDistillationFingerprint(indexDb, { scope: 'global', subtask: 'domain_distillation', policyEpoch: DISTILLATION_SCHEMA_VERSION });
                   saveDistillationFingerprint(stateDb, { scope: 'global', subtask: 'domain_distillation', fingerprint: fp, now: nowTs });
                 } catch {}
               }
@@ -891,6 +894,36 @@ export async function runBackgroundLearningTask({
 // Automatic Final Learning Stage (R2 + R3 + F05 + F10):
 // Exports adjudication OR range pack with full-field dataAccess check -> bounded read-only re-verification tool loop
 // -> settles through unified settleFinalLearningPack with verified evidence & deliveredEvidenceKeys!
+const REPAIRABLE_FINAL_ERRORS = new Set([
+  'INVALID_FINAL_LEARNING_JSON',
+  'INVALID_PACK_SUBMISSION',
+  'INVALID_RANGE_SUBMISSION',
+  'CONTRADICTORY_RANGE_SUBMISSION',
+  'RANGE_APPLIED_WITHOUT_OPERATIONS',
+  'INVALID_LATEX_OR_CONTROL_CHAR',
+  'PATCH_REVISE_FAILED',
+  'REVISION_STRUCTURED_INCONSISTENCY',
+  'SHRINKAGE_GUARD_TRIGGERED',
+  'HEADING_LOSS_GUARD_TRIGGERED',
+  'EVENT_AT_REWIND_BLOCKED',
+  'SILENT_CLAIMS_WIPE_BLOCKED',
+  'ORPHANED_BASIS_ON_DISCARD',
+  'COGNITION_DISCARD_FORBIDDEN',
+  'RELATION_TARGET_NOT_FOUND',
+  'INVALID_RELATION_PAYLOAD',
+  'EMPTY_RELATION_OP',
+  'CANNOT_MERGE_PROTECTED_SOURCE',
+  'CREATE_MISSING_BASIS',
+  'FACT_CONTRADICTION',
+  'FACT_INSUFFICIENT_EVIDENCE',
+  'MISSING_SIX_ELEMENTS',
+  'MISSING_OP_TARGET_ID',
+  'OP_TARGET_OUT_OF_SCOPE',
+  'UNREFERENCED_OPERATIONS',
+  'INVALID_ADJUDICATION_OUTCOME',
+  'APPLIED_OPS_MISMATCH',
+]);
+
 export async function runAutomaticFinalLearningStage({
   root,
   stateDb,
@@ -906,7 +939,11 @@ export async function runAutomaticFinalLearningStage({
   maxTargets = 40,
   force = false,
   policy = null,
+  stageOverride = null,
+  origin = 'dream',
+  taskId: explicitTaskId = null,
   maxTurns = 6,
+  maxRepairTurns = 2,
   host,
   runtimeDir,
   deps = {},
@@ -932,7 +969,17 @@ export async function runAutomaticFinalLearningStage({
   });
   const pack = exported.pack;
   if (!pack || (subtask === 'adjudication' ? pack.caseCount === 0 : (pack.targetCount === 0 && !pack.auditScope))) {
-    return { ok: true, status: 'empty', subtask, caseCount: 0, targetCount: 0, settledCount: 0, emptyReason: pack?.emptyReason ?? null, staleCases: exported.staleCases ?? [] };
+    return {
+      ok: true,
+      status: 'empty',
+      subtask,
+      scope: pack?.scope ?? null,
+      caseCount: 0,
+      targetCount: 0,
+      settledCount: 0,
+      emptyReason: pack?.emptyReason ?? null,
+      staleCases: exported.staleCases ?? [],
+    };
   }
   const dataAccessMaterials = [];
   if (subtask === 'adjudication') {
@@ -941,6 +988,37 @@ export async function runAutomaticFinalLearningStage({
       if (cr) {
         dataAccessMaterials.push(...collectFinalLearningCaseMaterials(cr, { indexDb, stateDb, root, policy: effPolicy, host, runtimeDir }));
       }
+    }
+  } else if (subtask === 'vault_atlas_synthesis') {
+    const authIds = Array.isArray(exported.manifest?.allowedTargetIds) ? exported.manifest.allowedTargetIds : [];
+    const sampleRows = [];
+    for (const id of authIds.slice(0, 40)) {
+      try {
+        const r = indexDb.prepare("SELECT id, title, purpose, privacy, tags_json FROM entries WHERE space='main' AND id=? LIMIT 1").get(id);
+        if (r) sampleRows.push(r);
+      } catch {}
+    }
+    if (sampleRows.length > 0) {
+      for (const r of sampleRows) {
+        dataAccessMaterials.push({
+          id: `atlas:${r.id}`,
+          privacyFloor: classifyLocalPrivacyFloor({
+            text: `${r.title ?? ''}\n${r.purpose ?? ''}`,
+            privacy: r.privacy ?? 'private',
+            tags: parseJsonSafe(r.tags_json, []),
+            policy: effPolicy,
+          }),
+        });
+      }
+    } else {
+      dataAccessMaterials.push({
+        id: `atlas:${pack.packId}`,
+        privacyFloor: classifyLocalPrivacyFloor({
+          text: pack.frozenAtlasText ?? '',
+          privacy: 'private',
+          policy: effPolicy,
+        }),
+      });
     }
   } else {
     for (const t of pack.scopeTargets ?? []) {
@@ -954,230 +1032,445 @@ export async function runAutomaticFinalLearningStage({
       });
     }
   }
-  const credReader = deps.readCredential ?? ((ref) => readCredentialAsync(ref));
-  const gw = new ModelGateway({
-    root,
-    stateDb,
-    transport: deps.transport ?? null,
-    credentialReader: credReader,
-    host,
-    runtimeDir,
-  });
-  const wh = new WorkHandlers({ root, stateDb, indexDb, host, runtimeDir });
-  const readOnlyTools = buildLearnerToolSchemas(profile?.provider)
-    .filter((t) => {
-      const n = t?.function?.name ?? t?.name;
-      return n === 'memory_catalog' || n === 'memory_search' || n === 'memory_read';
-    });
-  const deliveredEvidenceKeys = new Set();
-  const systemPrompt = subtask === 'adjudication'
-    ? '你是 YM-memory 最终学习裁决模型。你可使用只读工具（memory_catalog / memory_search / memory_read）独立重查原始语料、历史版本与反例（建议 1-2 轮内完成必要核查，不要重复查同一条目）；核查完毕后立即返回严格 JSON：{"adjudications":[{"escalationId":"...","outcome":"uphold_original|narrow_conditions|correct_objective|escalate_to_user","appliedOpIds":[],"evidenceSummary":"...","sixElements":{"originalIntent":"...","newEvidence":"...","conflictReason":"...","confirmedFacts":"...","decisionNeeded":"...","recommendation":"..."}}],"operations":[...]}。规则：uphold_original 与 escalate_to_user 的 appliedOpIds 必须为空数组且 operations 不得留有未引用操作；escalate_to_user 必须填齐上述 6 个非空字符串的 sixElements 字段；narrow_conditions 与 correct_objective 必须提供非空 appliedOpIds 且每项对应 operations 中的 opId。严禁越权修改案件外条目或删除 user_intent 声明，严禁引用不存在或未核实的证据。'
-    : '你是 YM-memory 最终学习范围综合模型（跨期综合 / 领域提炼 / 重学审计）。你可使用只读工具（memory_catalog / memory_search / memory_read）核查原始语料、前提依赖与反例（建议 1-2 轮内完成必要核查）；核查完毕后立即返回严格 JSON：{"outcome":"applied|no_change|insufficient_evidence","summary":"...","operations":[...]}。规则：no_change 与 insufficient_evidence 的 operations 必须为空数组；applied 的 operations 必须非空；严禁越权修改范围外条目或删除 user_intent 声明，若依赖前提已变化则不要强行提交旧结论。';
-  const messages = [
-    {
-      role: 'system',
-      content: systemPrompt,
-    },
-    {
-      role: 'user',
-      content: JSON.stringify(pack),
-    },
-  ];
-  const flTaskId = `final:${pack.packId}`;
-  let finalRawContent = null;
-  for (let turn = 0; turn < maxTurns; turn++) {
-    const isFinalTurn = turn === maxTurns - 1;
-    if (isFinalTurn && messages[messages.length - 1]?.role === 'tool') {
-      messages.push({
-        role: 'user',
-        content: '已到达只读核查轮次上限，请立即基于已查证证据返回严格 JSON 裁决结果，不要再调用任何工具。',
-      });
-    }
-    const gwRes = await gw.executeOperation({
-      operationId: `final-${pack.packId}-t${turn}`,
-      fingerprint: sha256Canonical({ packId: pack.packId, turn, cases: pack.cases.map((c) => [c.escalationId, c.caseVersion]) }),
+
+  // Register real learning_tasks row & in-memory tracker (AFTER exportFinalLearningPack dataAccess gate!)
+  const flTaskId = explicitTaskId || `final-${pack.packId}`;
+  const effRunId = pack.auditScope?.runId ?? runId ?? null;
+  const taskTargets = subtask === 'adjudication'
+    ? pack.cases.map((c) => ({ id: c.escalationId, kind: 'review_case', version: String(c.caseVersion ?? 1) }))
+    : (pack.scopeTargets && pack.scopeTargets.length > 0
+        ? pack.scopeTargets.map((t) => ({ id: t.id, kind: 'memory', version: String(t.version ?? '') }))
+        : [{ id: effRunId || pack.packId, kind: subtask === 'vault_atlas_synthesis' ? 'vault_atlas' : 'relearn_run', version: '1' }]);
+  const dashCtx = getDashCtx(root);
+  const sched = new LearningScheduler({ root, stateDb, indexDb, host, runtimeDir });
+  let dbTaskCreated = false;
+  try {
+    sched.createTask({
       taskId: flTaskId,
-      origin: 'dream',
-      stage: 'final_learning',
-      profile,
-      messages,
-      tools: (!isFinalTurn && readOnlyTools.length > 0) ? readOnlyTools : undefined,
-      responseFormat: 'json_object',
-      dataAccessMaterials,
-      policy: effPolicy,
-      recipient: 'final_learning',
-      now: Date.now(),
+      runId: effRunId,
+      purpose: subtask,
+      subtask,
+      scope: pack.scope ?? { domain, project, runId: effRunId },
+      mode: 'final_learning',
+      origin,
+      profileId: profile?.id ?? null,
+      modelVersion: profile?.model ?? null,
+      policyEpoch: String(effPolicy.policyEpoch ?? '0.16.0'),
+      includeMemoryContext: true,
+      targets: taskTargets,
+      atomicClaim: false,
+      initialStatus: 'running',
     });
-    if (gwRes.status !== 'committed') {
-      return { ok: false, status: gwRes.status, errorCode: gwRes.errorCode || 'FINAL_LEARNING_GATEWAY_ERROR', packId: pack.packId };
-    }
-    const resp = gwRes.response ?? {};
-    const toolCalls = Array.isArray(resp.toolCalls) ? resp.toolCalls : [];
-    if (toolCalls.length === 0) {
-      finalRawContent = resp.content ?? '{}';
-      break;
-    }
-    messages.push({
-      role: 'assistant',
-      content: resp.content ?? '',
-      ...(resp.reasoningContent !== undefined && resp.reasoningContent !== null ? { reasoning_content: resp.reasoningContent } : {}),
-      ...(resp.extraContent ? { extra_content: resp.extraContent } : {}),
-      tool_calls: toolCalls.map((tc) => {
-        const fnName = tc.function?.name ?? tc.name;
-        const rawArgs = tc.function?.arguments ?? tc.arguments ?? {};
-        const fnArgs = typeof rawArgs === 'string' ? rawArgs : JSON.stringify(rawArgs);
-        return {
-          id: tc.id,
-          type: 'function',
-          function: { name: fnName, arguments: fnArgs },
-          ...(tc.extra_content ? { extra_content: tc.extra_content } : {}),
-        };
-      }),
-    });
-    for (const tc of toolCalls) {
-      const tcName = tc.function?.name ?? tc.name;
-      const rawTcArgs = tc.function?.arguments ?? tc.arguments ?? {};
-      const args = typeof rawTcArgs === 'string' ? parseJsonSafe(rawTcArgs, {}) : (rawTcArgs ?? {});
-      let resultObj;
+    dbTaskCreated = true;
+  } catch {}
+  const tracker = {
+    id: flTaskId,
+    taskId: flTaskId,
+    mode: 'final_learning',
+    subtask,
+    origin,
+    profileId: profile?.id ?? null,
+    status: 'running',
+    startedAt: Date.now(),
+    targetCount: taskTargets.length,
+    completedCount: 0,
+    cancelled: false,
+  };
+  dashCtx?.learningTasks?.set(flTaskId, tracker);
+
+  const finalizeFlTask = (nextStatus, { lastError = null, memoryOps = null, targetOutcome = null } = {}) => {
+    const endTs = Date.now();
+    tracker.status = nextStatus;
+    tracker.endedAt = endTs;
+    if (nextStatus === 'completed') tracker.completedCount = taskTargets.length;
+    if (dbTaskCreated) {
       try {
-        const lookupFlPriv = (space, id) => {
-          if (!indexDb || !id || space === 'corpus') {
-            return { privacy: effPolicy?.privacy?.defaultCorpusPrivacy ?? 'private', tags: [] };
+        stateDb.prepare(
+          'UPDATE learning_tasks SET status = ?, last_error = ?, memory_ops_json = COALESCE(?, memory_ops_json), ended_at = ?, updated_at = ? WHERE task_id = ?',
+        ).run(
+          nextStatus,
+          lastError,
+          memoryOps ? JSON.stringify(memoryOps) : null,
+          endTs,
+          endTs,
+          flTaskId,
+        );
+        const tgtSt = nextStatus === 'completed' ? 'completed' : (nextStatus === 'cancelled' ? 'cancelled' : (nextStatus === 'unconfirmed_hold' ? 'unconfirmed_hold' : 'failed'));
+        stateDb.prepare(
+          'UPDATE learning_targets SET status = ?, outcome = COALESCE(?, outcome), error_detail = ?, updated_at = ? WHERE task_id = ?',
+        ).run(tgtSt, targetOutcome, lastError, endTs, flTaskId);
+      } catch {}
+    }
+  };
+
+  const isCancelledNow = () => {
+    if (tracker.cancelled) return true;
+    if (!dbTaskCreated) return false;
+    try {
+      const st = stateDb.prepare('SELECT status FROM learning_tasks WHERE task_id = ?').get(flTaskId)?.status;
+      return st === 'cancelled';
+    } catch {
+      return false;
+    }
+  };
+
+  try {
+    const credReader = deps.readCredential ?? ((ref) => readCredentialAsync(ref));
+    const gw = new ModelGateway({
+      root,
+      stateDb,
+      transport: deps.transport ?? null,
+      credentialReader: credReader,
+      host,
+      runtimeDir,
+    });
+    const wh = new WorkHandlers({ root, stateDb, indexDb, host, runtimeDir });
+    const readOnlyTools = buildLearnerToolSchemas(profile?.provider)
+      .filter((t) => {
+        const n = t?.function?.name ?? t?.name;
+        return n === 'memory_catalog' || n === 'memory_search' || n === 'memory_read';
+      });
+    const deliveredEvidenceKeys = new Set();
+    const systemPrompt = buildFinalLearningSystemPrompt({ subtask, scope: pack.scope });
+    // Scheme C: Byte-0 frozen full-vault 5+1 atlas goes into messages[0] so Gemini 95% prefix cache hits across all turns!
+    const messages = subtask === 'vault_atlas_synthesis'
+      ? [
+          { role: 'system', content: `${systemPrompt}\n\n## 冻结全库 5+1 图谱（100% 覆盖）\n${pack.frozenAtlasText ?? ''}` },
+          { role: 'user', content: JSON.stringify(pack.dynamicPayload ?? {}) },
+        ]
+      : [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: JSON.stringify(pack) },
+        ];
+    const maxReadEntries = Math.max(3, Number(effPolicy.dreaming?.finalLearning?.maxReadEntriesPerRun ?? 15));
+    const readEntryIdsSeen = new Set();
+    const safeStageOverride = stageOverride && typeof stageOverride === 'object' ? stageOverride : {};
+    let repairAttempts = 0;
+    let lastErrorRes = null;
+
+    for (let turn = 0; turn < maxTurns; turn++) {
+      if (isCancelledNow()) {
+        finalizeFlTask('cancelled', { lastError: 'CANCELLED_BY_USER' });
+        return { ok: false, status: 'cancelled', errorCode: 'CANCELLED_BY_USER', taskId: flTaskId, packId: pack.packId, subtask };
+      }
+      const isFinalTurn = turn === maxTurns - 1;
+      if (isFinalTurn && messages[messages.length - 1]?.role === 'tool') {
+        messages.push({
+          role: 'user',
+          content: '已到达只读核查轮次上限，请立即基于已查证证据返回严格 JSON 裁决结果，不要再调用任何工具。',
+        });
+      }
+      const isGeminiProvider = profile?.provider === 'gemini';
+      const turnTools = readOnlyTools.length > 0
+        ? (isGeminiProvider ? readOnlyTools : (!isFinalTurn ? readOnlyTools : undefined))
+        : undefined;
+      const turnToolChoice = (isGeminiProvider && isFinalTurn && readOnlyTools.length > 0) ? 'none' : undefined;
+      const gwRes = await gw.executeOperation({
+        operationId: `final-${pack.packId}-t${turn}`,
+        fingerprint: sha256Canonical({
+          packId: pack.packId,
+          subtask,
+          turn,
+          cases: (pack.cases ?? []).map((c) => [c.escalationId, c.caseVersion]),
+        }),
+        taskId: flTaskId,
+        origin,
+        stage: 'final_learning',
+        profile,
+        policyStageConfig: effPolicy.learning?.stageConfig,
+        ...(safeStageOverride.thinking ? { thinking: safeStageOverride.thinking } : {}),
+        ...(safeStageOverride.reasoningEffort ? { reasoningEffort: safeStageOverride.reasoningEffort } : {}),
+        ...(safeStageOverride.maxOutputTokens ? { maxOutputTokens: safeStageOverride.maxOutputTokens } : {}),
+        messages,
+        tools: turnTools,
+        ...(turnToolChoice ? { toolChoice: turnToolChoice } : {}),
+        responseFormat: 'json_object',
+        dataAccessMaterials,
+        policy: effPolicy,
+        recipient: 'final_learning',
+        now: Date.now(),
+      });
+      if (gwRes.status !== 'committed') {
+        const errCode = gwRes.errorCode || 'FINAL_LEARNING_GATEWAY_ERROR';
+        const failTaskStatus = gwRes.status === 'unconfirmed_hold' ? 'unconfirmed_hold' : 'failed';
+        finalizeFlTask(failTaskStatus, { lastError: errCode });
+        return { ok: false, status: gwRes.status, errorCode: errCode, taskId: flTaskId, packId: pack.packId, subtask };
+      }
+      const resp = gwRes.response ?? {};
+      const assistantExtra = resp.extraContent
+        ?? (typeof resp.thoughtSignature === 'string' && resp.thoughtSignature.length > 0
+          ? { google: { thought_signature: resp.thoughtSignature } }
+          : null);
+      const toolCalls = Array.isArray(resp.toolCalls) ? resp.toolCalls : [];
+      if (toolCalls.length === 0) {
+        const rawContent = resp.content ?? '{}';
+        let parsed;
+        let parseFailed = false;
+        let parseErrMsg = '';
+        if (typeof rawContent === 'string') {
+          const extracted = extractJsonObject(rawContent);
+          if (!extracted.ok) {
+            parseFailed = true;
+            parseErrMsg = extracted.error || '无法解析 JSON 对象';
+          } else {
+            parsed = extracted.value;
           }
-          try {
-            const r = indexDb.prepare(
-              "SELECT privacy, tags_json FROM entries WHERE space = ? AND id = ? AND lifecycle = 'active' ORDER BY publication = 'published' DESC LIMIT 1",
-            ).get(space || 'main', id);
-            if (!r) return { privacy: 'private', tags: [] };
-            let parsedTags = [];
-            try { parsedTags = JSON.parse(r.tags_json || '[]'); } catch {}
-            return { privacy: r.privacy ?? 'private', tags: Array.isArray(parsedTags) ? parsedTags : [] };
-          } catch {
-            return { privacy: 'private', tags: [] };
+        } else {
+          parsed = rawContent;
+        }
+
+        if (parseFailed) {
+          lastErrorRes = { ok: false, status: 'failed', errorCode: 'INVALID_FINAL_LEARNING_JSON', message: parseErrMsg, taskId: flTaskId, packId: pack.packId, subtask };
+          if (repairAttempts < maxRepairTurns && !isFinalTurn) {
+            repairAttempts += 1;
+            messages.push({
+              role: 'assistant',
+              content: String(rawContent).slice(0, 4000),
+              ...(resp.reasoningContent !== undefined && resp.reasoningContent !== null ? { reasoning_content: resp.reasoningContent } : {}),
+              ...(assistantExtra ? { extra_content: assistantExtra } : {}),
+            });
+            messages.push({
+              role: 'user',
+              content: `上次输出 JSON 解析失败（INVALID_FINAL_LEARNING_JSON: ${parseErrMsg}）。请立即重新输出一个严格合法的 JSON 对象，注意 LaTeX 反斜杠双转义（\\\\frac、\\\\beta 等），不要附带多余文本。`,
+            });
+            continue;
           }
+          finalizeFlTask('failed', { lastError: 'INVALID_FINAL_LEARNING_JSON' });
+          return lastErrorRes;
+        }
+
+        const settled = settleFinalLearningPack({
+          root,
+          stateDb,
+          indexDb,
+          packId: pack.packId,
+          requestId: `auto-final:${pack.packId}`,
+          submission: parsed,
+          recipientProfile: profile,
+          allowPartial: subtask !== 'adjudication',
+          policy: effPolicy,
+          deliveredEvidenceKeys,
+          host,
+          runtimeDir,
+        });
+        if (!settled.ok) {
+          lastErrorRes = { ok: false, status: 'failed', errorCode: settled.code, message: settled.message, taskId: flTaskId, packId: pack.packId, subtask };
+          if (REPAIRABLE_FINAL_ERRORS.has(settled.code) && repairAttempts < maxRepairTurns && !isFinalTurn) {
+            repairAttempts += 1;
+            const detailHint = settled.conflicts
+              ? ` conflicts=${JSON.stringify(settled.conflicts).slice(0, 800)}`
+              : (settled.missing ? ` missing=${JSON.stringify(settled.missing)}` : '');
+            messages.push({
+              role: 'assistant',
+              content: typeof rawContent === 'string' ? rawContent.slice(0, 4000) : JSON.stringify(parsed).slice(0, 4000),
+              ...(resp.reasoningContent !== undefined && resp.reasoningContent !== null ? { reasoning_content: resp.reasoningContent } : {}),
+              ...(assistantExtra ? { extra_content: assistantExtra } : {}),
+            });
+            messages.push({
+              role: 'user',
+              content: `上次提交被校验拒绝：code=${settled.code}${settled.entryId ? `, entryId=${settled.entryId}` : ''}${settled.message ? `, message=${settled.message}` : ''}${detailHint}。请仅针对该校验错误修正后重新返回严格合法的完整 JSON。`,
+            });
+            continue;
+          }
+          finalizeFlTask('failed', { lastError: settled.code });
+          return lastErrorRes;
+        }
+
+        try {
+          await drainPendingDownstreamRechecks({ root, stateDb, indexDb, host, runtimeDir });
+        } catch {}
+        const outcomeVal = settled.outcome ?? (subtask === 'adjudication' ? 'adjudicated' : 'applied');
+        const committedIds = settled.committed ?? [];
+        const summaryText = typeof parsed?.summary === 'string' ? parsed.summary : '';
+        finalizeFlTask('completed', {
+          targetOutcome: outcomeVal,
+          memoryOps: {
+            subtask,
+            packId: pack.packId,
+            scope: pack.scope ?? null,
+            outcome: outcomeVal,
+            committed: committedIds,
+            committedCount: committedIds.length,
+            caseCount: pack.caseCount ?? 0,
+            targetCount: pack.targetCount ?? 0,
+            summary: summaryText.slice(0, 500),
+            repairAttempts,
+          },
+        });
+        return {
+          ok: true,
+          status: 'completed',
+          taskId: flTaskId,
+          packId: pack.packId,
+          subtask,
+          scope: pack.scope ?? null,
+          caseCount: pack.caseCount ?? 0,
+          targetCount: pack.targetCount ?? 0,
+          outcome: outcomeVal,
+          committed: committedIds,
+          receiptId: settled.receiptId,
+          commitId: settled.commitId,
+          adjudications: settled.adjudications ?? [],
+          summary: summaryText,
+          repairAttempts,
+          staleCases: exported.staleCases ?? [],
         };
-        if (tcName === 'memory_catalog') {
-          const rawCat = wh.handleCatalog({ ...(args ?? {}), task: flTaskId, maxTokens: 1600 });
-          const safeCat = { ...rawCat };
-          for (const key of ['domains', 'projects', 'entries', 'items', 'recent']) {
-            if (!Array.isArray(safeCat[key])) continue;
-            safeCat[key] = safeCat[key].filter((it) => {
+      }
+
+      messages.push({
+        role: 'assistant',
+        content: resp.content ?? '',
+        ...(resp.reasoningContent !== undefined && resp.reasoningContent !== null ? { reasoning_content: resp.reasoningContent } : {}),
+        ...(assistantExtra ? { extra_content: assistantExtra } : {}),
+        tool_calls: toolCalls.map((tc) => {
+          const fnName = tc.function?.name ?? tc.name;
+          const rawArgs = tc.function?.arguments ?? tc.arguments ?? {};
+          const fnArgs = typeof rawArgs === 'string' ? rawArgs : JSON.stringify(rawArgs);
+          return {
+            id: tc.id,
+            type: 'function',
+            function: { name: fnName, arguments: fnArgs },
+            ...(tc.extra_content ? { extra_content: tc.extra_content } : {}),
+          };
+        }),
+      });
+      for (const tc of toolCalls) {
+        const tcName = tc.function?.name ?? tc.name;
+        const rawTcArgs = tc.function?.arguments ?? tc.arguments ?? {};
+        const args = typeof rawTcArgs === 'string' ? parseJsonSafe(rawTcArgs, {}) : (rawTcArgs ?? {});
+        let resultObj;
+        try {
+          const lookupFlPriv = (space, id) => {
+            if (!indexDb || !id || space === 'corpus') {
+              return { privacy: effPolicy?.privacy?.defaultCorpusPrivacy ?? 'private', tags: [] };
+            }
+            try {
+              const r = indexDb.prepare(
+                "SELECT privacy, tags_json FROM entries WHERE space = ? AND id = ? AND lifecycle = 'active' ORDER BY publication = 'published' DESC LIMIT 1",
+              ).get(space || 'main', id);
+              if (!r) return { privacy: 'private', tags: [] };
+              let parsedTags = [];
+              try { parsedTags = JSON.parse(r.tags_json || '[]'); } catch {}
+              return { privacy: r.privacy ?? 'private', tags: Array.isArray(parsedTags) ? parsedTags : [] };
+            } catch {
+              return { privacy: 'private', tags: [] };
+            }
+          };
+          if (tcName === 'memory_catalog') {
+            const rawCat = wh.handleCatalog({ ...(args ?? {}), task: flTaskId, maxTokens: 1600 });
+            const safeCat = { ...rawCat };
+            for (const key of ['domains', 'projects', 'entries', 'items', 'recent']) {
+              if (!Array.isArray(safeCat[key])) continue;
+              safeCat[key] = safeCat[key].filter((it) => {
+                const meta = (it?.privacy && Array.isArray(it?.tags))
+                  ? { privacy: it.privacy, tags: it.tags }
+                  : lookupFlPriv(it?.space || 'main', it?.id);
+                return isEntryAuthorizedForProfile(profile, {
+                  text: `${it?.title ?? ''}\n${it?.purpose ?? ''}`,
+                  privacy: meta.privacy,
+                  tags: meta.tags,
+                }, { policy: effPolicy, recipient: 'final_learning' });
+              });
+            }
+            resultObj = safeCat;
+          } else if (tcName === 'memory_search') {
+            const rawSrch = wh.handleSearch({ ...(args ?? {}), task: flTaskId, maxTokens: 1600, _searchProfile: 'learning' });
+            const items = Array.isArray(rawSrch?.items) ? rawSrch.items.filter((it) => {
               const meta = (it?.privacy && Array.isArray(it?.tags))
                 ? { privacy: it.privacy, tags: it.tags }
                 : lookupFlPriv(it?.space || 'main', it?.id);
               return isEntryAuthorizedForProfile(profile, {
-                text: `${it?.title ?? ''}\n${it?.purpose ?? ''}`,
+                text: `${it?.title ?? ''}\n${it?.snippet ?? ''}`,
                 privacy: meta.privacy,
+                sensitivity: it?.sensitivity ?? null,
                 tags: meta.tags,
               }, { policy: effPolicy, recipient: 'final_learning' });
-            });
+            }) : [];
+            resultObj = { ...rawSrch, items };
+          } else if (tcName === 'memory_read') {
+            const reqItems = Array.isArray(args?.items) ? args.items : [];
+            if (subtask === 'vault_atlas_synthesis' && readEntryIdsSeen.size >= maxReadEntries) {
+              resultObj = { ok: false, code: 'MAX_READ_ENTRIES_EXCEEDED', message: `已达到单次全库整理深读上限（${maxReadEntries} 条），请基于已读内容立即收敛返回严格 JSON。`, items: [] };
+            } else {
+              const readBudgetTokens = Math.min(32000, Math.max(8000, reqItems.length * 8000));
+              const rawRead = wh.handleRead({ ...(args ?? {}), task: flTaskId, maxTokens: readBudgetTokens });
+              const safeItems = [];
+              for (const it of rawRead?.items ?? []) {
+                if (it?.error) {
+                  safeItems.push(it);
+                  continue;
+                }
+                if (subtask === 'vault_atlas_synthesis' && it?.id) {
+                  readEntryIdsSeen.add(it.id);
+                }
+                const priv = it?.privacy ?? (it?.space === 'corpus' ? (effPolicy?.privacy?.defaultCorpusPrivacy ?? 'private') : 'private');
+                const authOk = isEntryAuthorizedForProfile(profile, {
+                  text: `${it?.title ?? ''}\n${typeof it?.content === 'string' ? it.content : ''}`,
+                  privacy: priv,
+                  sensitivity: it?.sensitivity ?? null,
+                  tags: Array.isArray(it?.tags) ? it.tags : [],
+                }, { policy: effPolicy, recipient: 'final_learning' });
+                if (!authOk) {
+                  safeItems.push({ ref: it.ref, space: it.space, id: it.id, error: 'DATA_ACCESS_NOT_AUTHORIZED' });
+                  continue;
+                }
+                dataAccessMaterials.push({
+                  id: `${it.space ?? 'main'}:${it.id}`,
+                  privacyFloor: classifyLocalPrivacyFloor({
+                    text: `${it?.title ?? ''}\n${typeof it?.content === 'string' ? it.content : ''}`,
+                    privacy: priv,
+                    sensitivity: it?.sensitivity ?? null,
+                    tags: Array.isArray(it?.tags) ? it.tags : [],
+                    policy: effPolicy,
+                  }),
+                });
+                if (it.space && it.id) {
+                  deliveredEvidenceKeys.add(`${it.space}:${it.id}`);
+                  if (it.version) deliveredEvidenceKeys.add(`${it.space}:${it.id}@${it.version}`);
+                }
+                if (it.section !== 'task_context') {
+                  const compactItem = { ...it };
+                  delete compactItem.claimMatches;
+                  delete compactItem.parallelConditions;
+                  if (it.space === 'main' && it.id && indexDb) {
+                    try {
+                      const er = indexDb.prepare("SELECT memberships_json FROM entries WHERE space = 'main' AND id = ? AND lifecycle = 'active' LIMIT 1").get(it.id);
+                      const parsedMems = parseJsonSafe(er?.memberships_json, []);
+                      compactItem.memberships = Array.isArray(parsedMems) ? parsedMems.map((m) => String(m?.id ?? m ?? '')).filter(Boolean) : [];
+                    } catch {}
+                    try {
+                      const relRows = indexDb.prepare("SELECT rel_type AS type, to_id AS target FROM graph_edges WHERE space = 'main' AND from_id = ? ORDER BY rel_type ASC, to_id ASC LIMIT 30").all(it.id);
+                      compactItem.relations = relRows.map((r) => ({ type: r.type, target: r.target }));
+                    } catch {}
+                  }
+                  safeItems.push(compactItem);
+                } else {
+                  safeItems.push(it);
+                }
+              }
+              resultObj = { ...rawRead, items: safeItems, ...(reqItems.length ? { readBudgetUsed: `${readEntryIdsSeen.size}/${maxReadEntries}` } : {}) };
+            }
+          } else {
+            resultObj = { ok: false, code: 'TOOL_NOT_ALLOWED_IN_FINAL_LEARNING', tool: tcName };
           }
-          resultObj = safeCat;
-        } else if (tcName === 'memory_search') {
-          const rawSrch = wh.handleSearch({ ...(args ?? {}), task: flTaskId, maxTokens: 1600, _searchProfile: 'learning' });
-          const items = Array.isArray(rawSrch?.items) ? rawSrch.items.filter((it) => {
-            const meta = (it?.privacy && Array.isArray(it?.tags))
-              ? { privacy: it.privacy, tags: it.tags }
-              : lookupFlPriv(it?.space || 'main', it?.id);
-            return isEntryAuthorizedForProfile(profile, {
-              text: `${it?.title ?? ''}\n${it?.snippet ?? ''}`,
-              privacy: meta.privacy,
-              sensitivity: it?.sensitivity ?? null,
-              tags: meta.tags,
-            }, { policy: effPolicy, recipient: 'final_learning' });
-          }) : [];
-          resultObj = { ...rawSrch, items };
-        } else if (tcName === 'memory_read') {
-          const rawRead = wh.handleRead({ ...(args ?? {}), task: flTaskId, maxTokens: 2400 });
-          const safeItems = [];
-          for (const it of rawRead?.items ?? []) {
-            if (it?.error) {
-              safeItems.push(it);
-              continue;
-            }
-            const priv = it?.privacy ?? (it?.space === 'corpus' ? (effPolicy?.privacy?.defaultCorpusPrivacy ?? 'private') : 'private');
-            const authOk = isEntryAuthorizedForProfile(profile, {
-              text: `${it?.title ?? ''}\n${typeof it?.content === 'string' ? it.content : ''}`,
-              privacy: priv,
-              sensitivity: it?.sensitivity ?? null,
-              tags: Array.isArray(it?.tags) ? it.tags : [],
-            }, { policy: effPolicy, recipient: 'final_learning' });
-            if (!authOk) {
-              safeItems.push({ ref: it.ref, space: it.space, id: it.id, error: 'DATA_ACCESS_NOT_AUTHORIZED' });
-              continue;
-            }
-            dataAccessMaterials.push({
-              id: `${it.space ?? 'main'}:${it.id}`,
-              privacyFloor: classifyLocalPrivacyFloor({
-                text: `${it?.title ?? ''}\n${typeof it?.content === 'string' ? it.content : ''}`,
-                privacy: priv,
-                sensitivity: it?.sensitivity ?? null,
-                tags: Array.isArray(it?.tags) ? it.tags : [],
-                policy: effPolicy,
-              }),
-            });
-            if (it.space && it.id) {
-              deliveredEvidenceKeys.add(`${it.space}:${it.id}`);
-              if (it.version) deliveredEvidenceKeys.add(`${it.space}:${it.id}@${it.version}`);
-            }
-            safeItems.push(it);
-          }
-          resultObj = { ...rawRead, items: safeItems };
-        } else {
-          resultObj = { ok: false, code: 'TOOL_NOT_ALLOWED_IN_FINAL_LEARNING', tool: tcName };
+        } catch (err) {
+          resultObj = { ok: false, code: 'TOOL_ERROR', message: sanitizeError(err) };
         }
-      } catch (err) {
-        resultObj = { ok: false, code: 'TOOL_ERROR', message: sanitizeError(err) };
+        messages.push({
+          role: 'tool',
+          tool_call_id: tc.id,
+          name: tcName,
+          content: JSON.stringify(resultObj),
+        });
       }
-      messages.push({
-        role: 'tool',
-        tool_call_id: tc.id,
-        name: tcName,
-        content: JSON.stringify(resultObj),
-      });
     }
+    const maxErr = lastErrorRes?.errorCode || 'FINAL_LEARNING_MAX_TURNS_EXCEEDED';
+    finalizeFlTask('failed', { lastError: maxErr });
+    return lastErrorRes ?? { ok: false, status: 'failed', errorCode: 'FINAL_LEARNING_MAX_TURNS_EXCEEDED', taskId: flTaskId, packId: pack.packId, subtask };
+  } catch (err) {
+    finalizeFlTask('failed', { lastError: sanitizeError(err) });
+    throw err;
   }
-  if (finalRawContent === null) {
-    return { ok: false, status: 'failed', errorCode: 'FINAL_LEARNING_MAX_TURNS_EXCEEDED', packId: pack.packId };
-  }
-  let parsed;
-  if (typeof finalRawContent === 'string') {
-    const extracted = extractJsonObject(finalRawContent);
-    if (!extracted.ok) {
-      return { ok: false, status: 'failed', errorCode: 'INVALID_FINAL_LEARNING_JSON', message: extracted.error, packId: pack.packId };
-    }
-    parsed = extracted.value;
-  } else {
-    parsed = finalRawContent;
-  }
-  const settled = settleFinalLearningPack({
-    root,
-    stateDb,
-    indexDb,
-    packId: pack.packId,
-    requestId: `auto-final:${pack.packId}`,
-    submission: parsed,
-    recipientProfile: profile,
-    policy: effPolicy,
-    deliveredEvidenceKeys,
-    host,
-    runtimeDir,
-  });
-  if (!settled.ok) {
-    return { ok: false, status: 'failed', errorCode: settled.code, message: settled.message, packId: pack.packId };
-  }
-  try {
-    await drainPendingDownstreamRechecks({ root, stateDb, indexDb, host, runtimeDir });
-  } catch {}
-  return {
-    ok: true,
-    status: 'completed',
-    packId: pack.packId,
-    caseCount: pack.caseCount,
-    receiptId: settled.receiptId,
-    commitId: settled.commitId,
-    adjudications: settled.adjudications,
-  };
 }
 
 // Shared Drain Execution Plan used by BOTH ym_learning_preview(drain:true) and ym_learning_start(drain:true) (R6).
@@ -1736,15 +2029,34 @@ export async function launchDreamingCycle({
         return { started: false, taskId: null, mode: 'final_learning', targetCount: 0, reason: 'final_learning_unavailable', stages: evalRes.stages, counts: evalRes.counts };
       }
       const flSubtask = execStage.subtask || 'adjudication';
+      const flMaxTargets = execStage.maxTargets ?? policy.dreaming?.finalLearning?.maxTargetsPerRun ?? 25;
       const runFl = async () => {
         try {
-          const flRes = await runAutomaticFinalLearningStage({ root, stateDb, indexDb, profile: flProfile, subtask: flSubtask, policy, host, runtimeDir, deps });
+          const flRes = await runAutomaticFinalLearningStage({
+            root,
+            stateDb,
+            indexDb,
+            profile: flProfile,
+            subtask: flSubtask,
+            domain: execStage.domain ?? null,
+            project: execStage.project ?? null,
+            runId: execStage.runId ?? null,
+            maxTargets: flMaxTargets,
+            stageOverride: execStage.stageOverride ?? null,
+            origin: 'dream',
+            policy,
+            host,
+            runtimeDir,
+            deps,
+          });
           recordOutcome({
             reason: evalRes.trigger ?? (forceRun ? 'manual' : 'executed'),
             trigger: evalRes.trigger ?? (forceRun ? 'manual' : null),
-            taskId: flRes.packId ?? null,
+            taskId: flRes.taskId ?? flRes.packId ?? null,
             mode: 'final_learning',
-            status: flRes.ok ? 'completed' : 'failed',
+            subtask: flSubtask,
+            scope: execStage.scopeKey ?? null,
+            status: flRes.status || (flRes.ok ? 'completed' : 'failed'),
           });
           return flRes;
         } finally {
@@ -1755,10 +2067,14 @@ export async function launchDreamingCycle({
         const flRes = await runFl();
         return {
           started: true,
-          taskId: flRes.packId ?? null,
+          taskId: flRes.taskId ?? flRes.packId ?? null,
+          packId: flRes.packId ?? null,
           mode: 'final_learning',
           subtask: flSubtask,
+          scope: flRes.scope ?? null,
           targetCount: flRes.caseCount ?? flRes.targetCount ?? 0,
+          outcome: flRes.outcome ?? null,
+          committed: flRes.committed ?? [],
           status: flRes.status,
           lastError: flRes.errorCode ?? null,
           reason: 'executed',
@@ -2751,6 +3067,99 @@ export async function handleLearningAction(name, args, { root, stateDb, indexDb,
     case 'ym_final_learning_pack': {
       if (args.action === 'list_packs') {
         return { packs: listFinalLearningPacks(stateDb) };
+      }
+      if (args.action === 'radar') {
+        return { radar: scanVaultStructuralAnomalies(stateDb, indexDb) };
+      }
+      if (args.action === 'seed_baseline') {
+        if (!args.confirmed) throw new Error('标定强模型学习基线需要 confirmed=true。');
+        return { baseline: seedFinalLearningBaseline({ stateDb, indexDb }) };
+      }
+      if (args.action === 'check_schedule') {
+        return {
+          schedule: evaluateFinalLearningSchedule({
+            root,
+            stateDb,
+            indexDb,
+            policy,
+            forceRun: Boolean(args.force),
+            host,
+            runtimeDir,
+          }),
+        };
+      }
+      if (args.action === 'run_auto') {
+        if (!args.confirmed) throw new Error('启动强模型自动学习需要 confirmed=true。');
+        const s2 = resolveStage2Backend(policy, { explicitProfileId: args.recipientProfile || null });
+        if (!s2.autoDispatch || !s2.profileId) {
+          return {
+            ok: false,
+            started: false,
+            status: 'unavailable',
+            reason: s2.reason || 'final_learning_unavailable',
+            stage2Backend: s2.backend,
+          };
+        }
+        const flProfile = loadProviderProfile(root, s2.profileId, { host, runtimeDir });
+        if (!flProfile) {
+          return {
+            ok: false,
+            started: false,
+            status: 'unavailable',
+            reason: 'profile_missing',
+            profile: s2.profileId,
+            stage2Backend: s2.backend,
+          };
+        }
+        const runningFl = [...ctx.learningTasks.values()].find((t) => t && t.mode === 'final_learning' && t.status === 'running');
+        if (runningFl) {
+          return { ok: false, started: false, status: 'already_running', taskId: runningFl.taskId };
+        }
+        const sched = evaluateFinalLearningSchedule({
+          root, stateDb, indexDb, policy, forceRun: Boolean(args.force), host, runtimeDir,
+        });
+        const effSubtask = args.subtask || sched.dueStage?.subtask || (policy.dreaming?.finalLearning?.periodicMode === 'scope_rotation' ? 'domain_distillation' : 'vault_atlas_synthesis');
+        const effDomain = args.domain ?? (args.subtask ? null : (sched.dueStage?.domain ?? null));
+        const effProject = args.project ?? (args.subtask ? null : (sched.dueStage?.project ?? null));
+        const effRunId = args.runId ?? (args.subtask ? null : (sched.dueStage?.runId ?? null));
+        const effMaxTargets = Number(args.maxTargets) || policy.dreaming?.finalLearning?.maxTargetsPerRun || 25;
+        const callOpts = {
+          root,
+          stateDb,
+          indexDb,
+          profile: flProfile,
+          subtask: effSubtask,
+          domain: effDomain,
+          project: effProject,
+          entryIds: Array.isArray(args.entryIds) ? args.entryIds : null,
+          runId: effRunId,
+          since: args.since ?? null,
+          until: args.until ?? null,
+          maxTargets: effMaxTargets,
+          force: Boolean(args.force),
+          stageOverride: s2.stageOverride ?? null,
+          origin: 'manual',
+          policy,
+          host,
+          runtimeDir,
+          deps,
+        };
+        if (args.wait === true) {
+          const result = await runAutomaticFinalLearningStage(callOpts);
+          return { ok: Boolean(result.ok), started: true, mode: 'final_learning', subtask: effSubtask, profile: flProfile.id, stage2Backend: s2.backend, result };
+        }
+        runAutomaticFinalLearningStage(callOpts).catch(() => {});
+        return {
+          ok: true,
+          started: true,
+          status: 'running',
+          mode: 'final_learning',
+          subtask: effSubtask,
+          domain: effDomain,
+          project: effProject,
+          profile: flProfile.id,
+          stage2Backend: s2.backend,
+        };
       }
       const resolveFlRecipient = () => {
         const pid = args.recipientProfile || resolveRoleModelConfig(policy, 'finalLearning')?.profile || policy.dreaming?.sovereignProfile || null;

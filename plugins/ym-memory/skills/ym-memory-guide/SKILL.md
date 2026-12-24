@@ -1,15 +1,15 @@
 ---
 name: ym-memory-guide
-description: Local guide for YM-memory in Codex and Antigravity — 1.0.0-beta.1 (Pure 5+1, user_maintained protection, autonomous 5-zone formal learning with stage_draft & patch_revise, unified Final Learning adjudication, strict dataAccess governance, independent relearning, and offline Dashboard v5).
+description: Local guide for YM-memory in Codex and Antigravity — 1.0.0-beta.2 (Pure 5+1, user_maintained protection, autonomous 5-zone formal learning with stage_draft & patch_revise, Scheme C strong-model final learning, built-in update checker & auto-updater, and offline Dashboard v5).
 ---
 
-# YM-memory 使用指南（1.0.0-beta.1）
+# YM-memory 使用指南（1.0.0-beta.2）
 
 YM-memory 是独立于具体大语言模型与 AI 平台的本地长期记忆系统（Windows-first），统一服务于 **Codex** 与 **Antigravity**。单文件入口 `ym-memory.mjs` 同时提供 stdio MCP、会话 Hook、CLI 与 `control-worker`；个人记忆库永远留存本地，公开版本仅通过白名单脚本 `npm run export:public` 发布纯框架（源码级零隐私泄露）。
 
 ---
 
-## 外部模型怎样使用记忆 · ym-memory/1.0.0-beta.1
+## 外部模型怎样使用记忆 · ym-memory/1.0.0-beta.2
 
 工作模型专注于完成当前任务、按需自主检索已有记忆，并仅在**用户明确要求**时执行记忆维护操作。日常学习与记忆积累由后台流水线持续完成，无须工作模型每轮主动提取知识或汇报进度。
 
@@ -33,7 +33,7 @@ YM-memory 是独立于具体大语言模型与 AI 平台的本地长期记忆系
 
 ---
 
-## 1. 本地架构（1.0.0-beta.1）
+## 1. 本地架构（1.0.0-beta.2）
 
 - **三类存储空间**：
   - `main`：长期正式记忆（Tier 0 权威源 `memory/verified/`、`memory/candidate/`、`memory/archive/`、`memory/snapshots/`、`memory/manifest.json`）及 Tier 1 设备账本 `memory/ledger/`；
@@ -91,6 +91,14 @@ Set-Location '<YOUR_YM_MEMORY_DIR>'
 .\ym.cmd relearn preview --project <projectId>
 .\ym.cmd relearn start --project <projectId> --scope-hash <hash>
 .\ym.cmd dream check
+.\ym.cmd final radar
+.\ym.cmd final seed-baseline
+.\ym.cmd final check
+
+# 版本检测与安全无损自动更新（绝不覆盖 memory/、corpus/、config/ 与 .ym-runtime/）
+.\ym.cmd self-update status
+.\ym.cmd self-update check --force
+.\ym.cmd self-update apply
 
 # 公开框架白名单导出与源码隐私门禁
 npm run export:public

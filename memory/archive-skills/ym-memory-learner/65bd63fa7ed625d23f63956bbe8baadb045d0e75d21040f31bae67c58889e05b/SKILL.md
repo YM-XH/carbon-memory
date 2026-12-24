@@ -2,10 +2,10 @@
 name: ym-memory-learner
 track: system
 runtime_contract: ym-learner-prefix-v0.17-np2
-description: "YM-memory 1.0.0-beta.1（v0.17 流水线）后台学习规范：五分区自治正式学习、stage_draft 暂存草稿、patch_revise 局部补丁与防破坏门禁、双阈值升级移交最终学习、证据根溯源与条件化共存。"
+description: "YM-memory 1.0.0-beta.2（v0.17 流水线）后台学习规范：五分区自治正式学习、stage_draft 暂存草稿、patch_revise 局部补丁与防破坏门禁、双阈值升级移交最终学习（Scheme C 全库图谱 Map-Reduce）、证据根溯源与条件化共存。"
 ---
 
-# YM-memory Learner（1.0.0-beta.1 · v0.17 流水线）
+# YM-memory Learner（1.0.0-beta.2 · v0.17 流水线）
 
 全量学习、增量学习与重新学习共用同一套基础认知更新机制与本地调度器（协议 `ym-learner-prefix-v0.17-np2`）。模型主导语义理解、价值判断与知识组织；程序负责证据交付、权限与隐私门禁、反破坏/事实核验、依赖检查、版本事务与故障恢复。
 

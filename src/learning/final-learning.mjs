@@ -6,16 +6,28 @@ import { assertProfileDataAccess, classifyLocalPrivacyFloor, isEntryAuthorizedFo
 import { readCorpusRecordAt } from '../corpus/session-window.mjs';
 import { normalizeClaims } from '../domain/claims.mjs';
 import { parseFrontmatterDocument, renderCanonicalMarkdown } from '../domain/markdown.mjs';
+import { applyMarkdownPatchOps, evaluateAntiDestructionGuards } from '../domain/markdown-patch.mjs';
 import { computeEventId } from '../domain/observations.mjs';
+import { batchUpsertAliases, readRetrievalAliases } from '../domain/retrieval-aliases.mjs';
 import { commitSnapshot, readImmutableArchiveBlob, recoverCommitFromJournal } from '../domain/snapshot-committer.mjs';
-import { materializeIndex } from '../domain/materializer.mjs';
+import { materializeIndex, refreshAliasIndex } from '../domain/materializer.mjs';
 import { isUserProtectedEntry, normalizeSingleTrackMeta } from '../domain/types.mjs';
+import { checkOrphanedBasisOnDiscard } from '../governance/basis-guard.mjs';
 import { enqueueDownstreamRecheck } from '../governance/downstream-recheck.mjs';
+import { verifyQuantitativeFacts, verifyRevisionStructuredConsistency } from '../governance/fact-verifier.mjs';
 import {
   checkDistillationInputChanged,
   computeDistillationFingerprint,
+  DISTILLATION_SCHEMA_VERSION,
+  entryMatchesFinalScope,
   saveDistillationFingerprint,
 } from '../governance/evidence-lineage.mjs';
+import {
+  buildFrozenVaultAtlas,
+  collectActiveEntryVersionsMap,
+  saveFinalLearningBaseline,
+  scanVaultStructuralAnomalies,
+} from './final-radar.mjs';
 import { summarizeRelearnRun } from './relearn.mjs';
 
 export const FINAL_LEARNING_SUBTASKS = Object.freeze([
@@ -23,6 +35,7 @@ export const FINAL_LEARNING_SUBTASKS = Object.freeze([
   'cross_period_synthesis',
   'domain_distillation',
   'relearn_audit',
+  'vault_atlas_synthesis',
 ]);
 
 export const REQUIRED_SIX_ELEMENTS = Object.freeze([
@@ -176,13 +189,29 @@ function stableJson(val) {
   return JSON.stringify(val ?? null);
 }
 
-// Structural Red Lines Enforcer (v0.16 §7.3, T07):
+// Structural Red Lines Enforcer (v0.16 §7.3, T07 + Scheme C range sovereignty & inheritance fix):
 // Program guards hard structural invariants; Final Learning judges semantic boundary inside those lines!
+function isDynamicProjectSurfaceOnlyOp(existingRow, op) {
+  if (!op || op.action === 'merge_into' || op._mergeRole === 'target' || op._mergeRole === 'source') return false;
+  if (!existingRow || existingRow.form !== 'cognition' || existingRow.cognition_kind !== 'project') return false;
+  if ((existingRow.project_status || 'active') !== 'active') return false;
+  const touchesDynamic = op.currentStage !== undefined || op.openQuestions !== undefined || op.nextStep !== undefined || (Array.isArray(op.searchAliases) && op.searchAliases.length > 0);
+  if (!touchesDynamic) return false;
+  if (op.action === 'patch_revise' && Array.isArray(op.patchOps) && op.patchOps.length > 0) return false;
+  if (op.content !== undefined && op.content !== null && String(op.content).trim() !== String(existingRow.body ?? '').trim()) return false;
+  if (op.title !== undefined && String(op.title).trim() !== String(existingRow.title ?? '').trim()) return false;
+  if (op.purpose !== undefined && String(op.purpose).trim() !== String(existingRow.purpose ?? '').trim()) return false;
+  if (op.projectStatus !== undefined && op.projectStatus !== existingRow.project_status) return false;
+  if (op.memberships !== undefined || op.claims !== undefined || op.tags !== undefined || op.aliases !== undefined || op.applicability !== undefined || op.parameters !== undefined || op.userMaintained !== undefined || op.relations !== undefined || op.basis !== undefined || op.eventAt !== undefined) return false;
+  return true;
+}
+
 export function validateFinalLearningStructuralRedLines({
   existingRow = null,
   existingClaims = [],
   proposedOp = {},
   isUserRuling = false,
+  isRangeTask = false,
 } = {}) {
   if (isUserRuling) {
     return { ok: true, violations: [] };
@@ -194,7 +223,7 @@ export function validateFinalLearningStructuralRedLines({
     if (proposedOp.userMaintained === false) {
       violations.push({ code: 'cannot_release_user_maintained', id: existingRow.id });
     }
-    if (proposedOp.action === 'discard' || proposedOp.lifecycle === 'archived') {
+    if (proposedOp.action === 'discard' || proposedOp.action === 'merge_into' || proposedOp.lifecycle === 'archived') {
       violations.push({ code: 'cannot_discard_protected', id: existingRow.id });
     }
     if (proposedOp.currentId && proposedOp.currentId !== existingRow.current_id) {
@@ -235,17 +264,23 @@ export function validateFinalLearningStructuralRedLines({
     if (prevOrig && nextOrig !== undefined && nextOrig !== prevOrig) {
       violations.push({ code: 'cannot_alter_original_expression', id: existingRow.id });
     }
+    // Range-task sovereignty boundary (Scheme C P0-4): never mutate protected body/title/purpose/claims directly in range tasks!
+    if (isRangeTask && proposedOp.action !== 'link_relations' && !isDynamicProjectSurfaceOnlyOp(existingRow, proposedOp)) {
+      violations.push({ code: 'cannot_mutate_protected_in_range_task', id: existingRow.id });
+    }
   }
 
   // Regardless of userMaintained flag, system may NEVER alter/delete/downgrade user_intent claims (§7.3)!
+  // Fix P1-2: when proposedOp.claims is omitted on non-destructive updates (revise/patch_revise/patch_meta/link_relations),
+  // existingClaims are inherited intact — do NOT falsely reject with user_intent_claims_dropped!
   const intentClaims = (Array.isArray(existingClaims) ? existingClaims : [])
     .filter((c) => (c?.claimKind ?? c?.claim_kind) === 'user_intent');
   if (intentClaims.length > 0) {
-    const nextClaims = Array.isArray(proposedOp.claims) ? proposedOp.claims : null;
-    if (!nextClaims) {
+    const isDestructiveOnSource = proposedOp.action === 'discard' || (proposedOp.action === 'merge_into' && proposedOp._mergeRole === 'source');
+    if (isDestructiveOnSource) {
       violations.push({ code: 'user_intent_claims_dropped', id: existingRow?.id ?? null });
-    } else {
-      const nextById = new Map(nextClaims.map((c) => [c.claimId, c]));
+    } else if (Array.isArray(proposedOp.claims)) {
+      const nextById = new Map(proposedOp.claims.map((c) => [c.claimId, c]));
       for (const ic of intentClaims) {
         const cid = ic.claimId ?? ic.claim_id;
         const matched = nextById.get(cid);
@@ -1169,6 +1204,13 @@ export function adjudicateCases({
           },
         }, { id: tid });
 
+        const safety = validateFinalLearningContentSafety(
+          op.content ?? loadedOrig.body ?? existingRow?.body ?? '',
+          nextClaims,
+          tid,
+        );
+        if (!safety.ok) return { ...safety, escalationId, opId };
+
         const rendered = renderCanonicalMarkdown(meta, op.content ?? loadedOrig.body ?? existingRow?.body ?? '', { claims: nextClaims });
         snapshotOps.push({ kind: 'verified', id: tid, content: rendered.content });
         snapshotOps.push({ kind: 'delete_candidate', id: tid });
@@ -1328,6 +1370,43 @@ function collectDeliveredKeysForCases(caseRows, indexDb) {
   return [...keys];
 }
 
+const RAW_CONTROL_CHAR_RE = /[\u0008\u000c]/;
+const FENCED_CODE_BLOCK_RE = /(```|~~~)[\s\S]*?\1/g;
+
+function validateFinalLearningContentSafety(content, claims = [], entryId = '') {
+  const bodyStr = typeof content === 'string' ? content : '';
+  if (RAW_CONTROL_CHAR_RE.test(bodyStr)) {
+    return {
+      ok: false,
+      code: 'INVALID_LATEX_OR_CONTROL_CHAR',
+      entryId,
+      message: '正文包含未转义控制字符（如 \\u0008 / \\u000c），请检查 JSON 内 LaTeX 反斜杠双转义（\\\\frac、\\\\beta 等）。',
+    };
+  }
+  const stripped = bodyStr.replace(FENCED_CODE_BLOCK_RE, '');
+  const ddMatches = stripped.match(/\$\$/g);
+  if (ddMatches && ddMatches.length % 2 !== 0) {
+    return {
+      ok: false,
+      code: 'INVALID_LATEX_OR_CONTROL_CHAR',
+      entryId,
+      message: `正文包含未闭合的 $$ 块级公式（共 ${ddMatches.length} 个 $$），请确保成对闭合。`,
+    };
+  }
+  for (const c of Array.isArray(claims) ? claims : []) {
+    const stmt = typeof c?.statement === 'string' ? c.statement : '';
+    if (RAW_CONTROL_CHAR_RE.test(stmt)) {
+      return {
+        ok: false,
+        code: 'INVALID_LATEX_OR_CONTROL_CHAR',
+        entryId,
+        message: `claim (${c?.claimId ?? ''}) 包含未转义控制字符，请检查 JSON 内 LaTeX 双转义。`,
+      };
+    }
+  }
+  return { ok: true };
+}
+
 function collectScopeEntries({ indexDb, subtask, domain = null, project = null, entryIds = null, since = null, until = null, maxTargets = 40 }) {
   if (!indexDb) return [];
   const cap = Math.max(1, Math.min(200, Number(maxTargets) || 40));
@@ -1340,41 +1419,46 @@ function collectScopeEntries({ indexDb, subtask, domain = null, project = null, 
     rows = indexDb.prepare(`
       SELECT * FROM entries
       WHERE space = 'main' AND lifecycle = 'active' AND publication = 'published' AND id IN (${ph})
-      ORDER BY COALESCE(event_at, '') ASC, id ASC
+      ORDER BY updated_at DESC, COALESCE(event_at, '') DESC, id ASC
     `).all(...arr);
   } else if (subtask === 'domain_distillation') {
-    rows = indexDb.prepare(`
-      SELECT * FROM entries
-      WHERE space = 'main' AND lifecycle = 'active' AND publication = 'published'
-        AND form = 'memory' AND zone = 'knowledge'
-      ORDER BY knowledge_kind ASC, COALESCE(event_at, '') ASC, id ASC
-      LIMIT ?
-    `).all(cap * 3);
+    rows = domain
+      ? indexDb.prepare(`
+          SELECT * FROM entries
+          WHERE space = 'main' AND lifecycle = 'active' AND publication = 'published'
+          ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END, updated_at DESC, COALESCE(event_at, '') DESC, id ASC
+        `).all(domain)
+      : indexDb.prepare(`
+          SELECT * FROM entries
+          WHERE space = 'main' AND lifecycle = 'active' AND publication = 'published'
+            AND form = 'memory' AND zone = 'knowledge'
+          ORDER BY updated_at DESC, COALESCE(event_at, '') DESC, id ASC
+          LIMIT ?
+        `).all(cap * 3);
   } else {
-    rows = indexDb.prepare(`
-      SELECT * FROM entries
-      WHERE space = 'main' AND lifecycle = 'active' AND publication = 'published'
-      ORDER BY COALESCE(event_at, '') ASC, updated_at DESC, id ASC
-      LIMIT ?
-    `).all(cap * 4);
+    rows = project
+      ? indexDb.prepare(`
+          SELECT * FROM entries
+          WHERE space = 'main' AND lifecycle = 'active' AND publication = 'published'
+          ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END, updated_at DESC, COALESCE(event_at, '') DESC, id ASC
+        `).all(project)
+      : indexDb.prepare(`
+          SELECT * FROM entries
+          WHERE space = 'main' AND lifecycle = 'active' AND publication = 'published'
+          ORDER BY updated_at DESC, COALESCE(event_at, '') DESC, id ASC
+          LIMIT ?
+        `).all(cap * 4);
   }
 
-  const out = [];
+  const matched = [];
   for (const r of rows) {
-    if (domain) {
-      const mems = parseJson(r.memberships_json, []).map((m) => String(m?.id ?? m ?? ''));
-      const tags = parseTagsJson(r.tags_json).map(String);
-      if (!mems.includes(domain) && !tags.includes(domain) && r.knowledge_kind !== domain) continue;
-    }
-    if (project) {
-      const mems = parseJson(r.memberships_json, []).map((m) => String(m?.id ?? m ?? ''));
-      if (r.id !== project && !mems.includes(project)) continue;
-    }
+    if (!entryMatchesFinalScope(r, { domain, project, subtask })) continue;
     if (since && r.event_at && String(r.event_at).slice(0, 10) < String(since).slice(0, 10)) continue;
     if (until && r.event_at && String(r.event_at).slice(0, 10) > String(until).slice(0, 10)) continue;
-    out.push(r);
-    if (out.length >= cap) break;
+    matched.push(r);
   }
+  const out = matched.slice(0, cap);
+  out._totalMatched = matched.length;
   return out;
 }
 
@@ -1436,21 +1520,39 @@ function buildScopePackTargets(rows, { indexDb, root, host, runtimeDir }) {
       ).all(r.id);
       for (const o of observations) if (o?.event_id) deliveredKeys.add(`feedback:${o.event_id}`);
     } catch {}
+    const uiClaimCount = (loaded.claims ?? []).filter((c) => (c?.claimKind ?? c?.claim_kind) === 'user_intent').length;
+    const isProtected = Boolean(r.user_maintained);
+    const protectedEditRule = isProtected
+      ? ((r.form === 'cognition' && r.cognition_kind === 'project' && (r.project_status || 'active') === 'active') ? 'dynamic_surface_only' : 'escalate_only')
+      : null;
     targets.push({
       id: r.id,
       version: r.version,
+      form: r.form,
+      cognitionKind: r.cognition_kind ?? null,
       zone: r.zone,
       memType: r.mem_type,
       knowledgeKind: r.knowledge_kind,
+      track: r.track ?? null,
+      projectStatus: r.project_status ?? null,
+      ideaStatus: r.idea_status ?? null,
+      timelineModule: r.timeline_module ?? null,
+      currentStage: r.current_stage ?? null,
+      nextStep: r.next_step ?? null,
       title: r.title,
       purpose: r.purpose ?? '',
       eventAt: evDate,
       historical: Boolean(r.historical),
-      userMaintained: Boolean(r.user_maintained),
+      userMaintained: isProtected,
+      hasUserIntentClaims: uiClaimCount > 0,
+      ...(protectedEditRule ? { protectedEditRule } : {}),
+      memberships: loaded.meta?.memberships ?? parseJson(r.memberships_json, []),
+      tags: loaded.meta?.tags ?? parseTagsJson(r.tags_json),
+      aliases: loaded.meta?.aliases ?? parseJson(r.aliases_json, []),
       body: loaded.body ?? r.body ?? '',
       claims: loaded.claims ?? [],
       relations: entryRels,
-      basis,
+      basis: basis.map((b) => (typeof b === 'object' && b ? { space: b.space || 'corpus', id: b.id } : b)),
       applicability: loaded.meta?.applicability ?? [],
       parameters: loaded.meta?.parameters ?? {},
       openQuestions: loaded.meta?.openQuestions ?? [],
@@ -1682,8 +1784,153 @@ export function exportFinalLearningPack({
         ? { id: policy.models.finalLearning.profile ?? 'finalLearning', dataAccess: policy.models.finalLearning.dataAccess }
         : null);
 
-  // F10: Range-based subtasks (domain_distillation / cross_period_synthesis / relearn_audit) work WITHOUT pending cases!
+  // Scheme C L2 & F10: Range-based subtasks (vault_atlas_synthesis / domain_distillation / cross_period_synthesis / relearn_audit) work WITHOUT pending cases!
   if (effSubtask !== 'adjudication') {
+    if (effSubtask === 'vault_atlas_synthesis') {
+      const atlas = buildFrozenVaultAtlas(indexDb, {
+        profile: resolvedRecipient,
+        policy,
+        recipient: 'final_learning',
+      });
+      const radar = scanVaultStructuralAnomalies(stateDb, indexDb, { now });
+      const targetAdverseObsHashes = {};
+      for (const id of atlas.authorizedIds) {
+        targetAdverseObsHashes[id] = computeActiveAdverseObsHash(indexDb, id);
+      }
+      const inputFingerprint = sha256Canonical(atlas.entryVersions);
+      const serverManifest = {
+        packId,
+        runId: null,
+        taskId,
+        subtask: 'vault_atlas_synthesis',
+        status: 'exported',
+        recipientProfileId: resolvedRecipient?.id ?? null,
+        scope: { vault: 'atlas', entryCount: atlas.entryCount, hierarchicalFallback: atlas.hierarchicalFallback },
+        truncated: false,
+        totalInScope: atlas.entryCount,
+        inputFingerprint,
+        targetVersions: atlas.entryVersions,
+        targetAdverseObsHashes,
+        premiseVersions: atlas.entryVersions,
+        premiseAdverseObsHashes: targetAdverseObsHashes,
+        targetPremises: {},
+        allowedTargetIds: atlas.authorizedIds,
+        deliveredEvidenceKeys: atlas.authorizedIds.flatMap((id) => [`main:${id}`, `main:${id}@${atlas.entryVersions[id]}`]),
+        cases: [],
+        createdAt: now,
+      };
+      stateDb.prepare('INSERT OR REPLACE INTO runtime_kv(key, value_json, updated_at) VALUES (?, ?, ?)')
+        .run(`${FINAL_PACK_PREFIX}${packId}`, JSON.stringify(serverManifest), now);
+
+      const authSet = new Set(atlas.authorizedIds);
+      const isRestrictedProfile = Boolean(resolvedRecipient);
+      const allowPrivateDeleted = !resolvedRecipient || resolvedRecipient?.dataAccess?.allowPrivate !== false;
+      const safeDeltaAdded = isRestrictedProfile ? radar.delta.added.filter((id) => authSet.has(id)) : radar.delta.added;
+      const safeDeltaModified = isRestrictedProfile ? radar.delta.modified.filter((id) => authSet.has(id)) : radar.delta.modified;
+      const safeDeltaDeleted = allowPrivateDeleted ? radar.delta.deleted : [];
+      const safeBelongsToDrift = isRestrictedProfile ? radar.belongsToDrift.filter((x) => authSet.has(x.id)) : radar.belongsToDrift;
+      const safeSemanticOrphans = isRestrictedProfile ? radar.semanticOrphans.filter((x) => authSet.has(x.id)) : radar.semanticOrphans;
+      const safeDuplicateClusters = isRestrictedProfile
+        ? radar.duplicateClusters.filter((x) => Array.isArray(x.entryIds) && x.entryIds.every((id) => authSet.has(id)))
+        : radar.duplicateClusters;
+      const safeStaleOpenQuestions = isRestrictedProfile ? radar.staleOpenQuestions.filter((x) => authSet.has(x.id)) : radar.staleOpenQuestions;
+      const safeWaitingDeferredGaps = isRestrictedProfile
+        ? radar.governanceSignals.waitingDeferredGaps.filter((x) => (
+            (!x.relatedEntryId || authSet.has(x.relatedEntryId))
+            && isEntryAuthorizedForProfile(resolvedRecipient, {
+              text: `${x.missingCondition ?? ''}`,
+              privacy: policy?.privacy?.defaultCorpusPrivacy ?? 'private',
+              tags: [],
+            }, { policy, recipient: 'final_learning' })
+          ))
+        : radar.governanceSignals.waitingDeferredGaps;
+      const safeOpenReviewCases = isRestrictedProfile
+        ? radar.governanceSignals.openReviewCases.filter((x) => !x.id || authSet.has(x.id))
+        : radar.governanceSignals.openReviewCases;
+      const safeAdverseObservations = isRestrictedProfile
+        ? radar.governanceSignals.adverseObservations.filter((x) => !x.id || authSet.has(x.id))
+        : radar.governanceSignals.adverseObservations;
+      const safeHighFrictionTelemetry = isRestrictedProfile
+        ? radar.governanceSignals.highFrictionTelemetry.filter((x) => authSet.has(x.id))
+        : radar.governanceSignals.highFrictionTelemetry;
+      const safePendingCandidates = (isRestrictedProfile
+        ? radar.governanceSignals.pendingCandidates.filter((x) => isEntryAuthorizedForProfile(resolvedRecipient, {
+            text: `${x.title ?? ''}`,
+            privacy: x.privacy ?? 'private',
+            tags: parseJson(x.tags_json, []),
+          }, { policy, recipient: 'final_learning' }))
+        : radar.governanceSignals.pendingCandidates
+      ).map(({ id, title, zone }) => ({ id, title, zone }));
+
+      const safeRadarSummary = isRestrictedProfile
+        ? {
+            ...radar.summary,
+            totalActivePublished: atlas.entryCount,
+            deltaChangedCount: safeDeltaAdded.length + safeDeltaModified.length + safeDeltaDeleted.length,
+            belongsToDriftCount: safeBelongsToDrift.length,
+            semanticOrphansCount: safeSemanticOrphans.length,
+            duplicateClustersCount: safeDuplicateClusters.length,
+            staleOpenQuestionsCount: safeStaleOpenQuestions.length,
+            openReviewCasesCount: safeOpenReviewCases.length,
+            adverseObservationsCount: safeAdverseObservations.length,
+            waitingDeferredGapsCount: safeWaitingDeferredGaps.length,
+            pendingCandidatesCount: safePendingCandidates.length,
+            highFrictionTelemetryCount: safeHighFrictionTelemetry.length,
+            ...(allowPrivateDeleted ? {} : { activeSessionDrafts: 0 }),
+          }
+        : radar.summary;
+
+      const dynamicPayload = {
+        schema: 'ym-vault-atlas-delta-v2',
+        packId,
+        subtask: 'vault_atlas_synthesis',
+        entryCount: atlas.entryCount,
+        hierarchicalFallback: atlas.hierarchicalFallback,
+        hasBaseline: radar.hasBaseline,
+        pressureScore: radar.pressureScore,
+        delta: {
+          added: safeDeltaAdded.slice(0, 60),
+          modified: safeDeltaModified.slice(0, 60),
+          deleted: safeDeltaDeleted.slice(0, 60),
+          changedCount: safeDeltaAdded.length + safeDeltaModified.length + safeDeltaDeleted.length,
+        },
+        radarSummary: safeRadarSummary,
+        anomalies: {
+          belongsToDrift: safeBelongsToDrift.slice(0, 20),
+          semanticOrphans: safeSemanticOrphans.slice(0, 20),
+          duplicateClusters: safeDuplicateClusters.slice(0, 15),
+          staleOpenQuestions: safeStaleOpenQuestions.slice(0, 15),
+          waitingDeferredGaps: safeWaitingDeferredGaps.slice(0, 10),
+          openReviewCases: safeOpenReviewCases.slice(0, 10),
+          adverseObservations: safeAdverseObservations.slice(0, 10),
+          highFrictionTelemetry: safeHighFrictionTelemetry.slice(0, 10),
+          pendingCandidates: safePendingCandidates.slice(0, 10),
+        },
+      };
+      const pack = {
+        schema: 'ym-final-learning-pack-v1',
+        packId,
+        subtask: 'vault_atlas_synthesis',
+        status: 'exported',
+        createdAt: new Date(now).toISOString(),
+        scope: serverManifest.scope,
+        truncated: false,
+        totalInScope: atlas.entryCount,
+        targetCount: atlas.entryCount,
+        scopeTargets: [],
+        frozenAtlasText: atlas.atlasText,
+        atlasEstimatedTokens: atlas.estimatedTokens,
+        dynamicPayload,
+        inputFingerprint,
+        caseCount: 0,
+        cases: [],
+      };
+      ensureDir(plansDir);
+      const packPath = path.join(plansDir, `final-pack-${packId}.json`);
+      writeJsonAtomic(packPath, { ...pack, frozenAtlasText: '[stored-in-frozen-prefix]' });
+      return { pack, packPath, manifest: serverManifest, staleCases: [] };
+    }
+
     const materialsToCheck = [];
     let scopePackData = {
       targets: [],
@@ -1699,22 +1946,28 @@ export function exportFinalLearningPack({
     let auditScope = null;
     let inputFingerprint = null;
     let emptyReason = null;
+    let totalInScope = 0;
+    let truncated = false;
 
     if (effSubtask === 'domain_distillation' || effSubtask === 'cross_period_synthesis') {
-      if (effSubtask === 'domain_distillation' && !force && !domain && !entryIds?.length) {
-        const fpCheck = checkDistillationInputChanged(stateDb, indexDb, { scope: 'global', subtask: 'domain_distillation' });
-        inputFingerprint = fpCheck.fingerprint ?? null;
+      const scopeKey = domain || project || 'global';
+      const policyEpoch = DISTILLATION_SCHEMA_VERSION;
+      if (!force && !entryIds?.length) {
+        const fpCheck = checkDistillationInputChanged(stateDb, indexDb, { scope: scopeKey, subtask: effSubtask, policyEpoch });
+        inputFingerprint = fpCheck.currentFingerprint ?? null;
         if (!fpCheck.changed) {
           emptyReason = 'input_unchanged';
         }
       }
       if (!emptyReason) {
         const rows = collectScopeEntries({ indexDb, subtask: effSubtask, domain, project, entryIds, since, until, maxTargets });
+        totalInScope = Number(rows._totalMatched ?? rows.length);
+        truncated = totalInScope > rows.length;
         if (rows.length === 0) {
           emptyReason = effSubtask === 'domain_distillation' ? 'no_domain_targets' : 'no_synthesis_targets';
         } else {
           scopePackData = buildScopePackTargets(rows, { indexDb, root, host, runtimeDir });
-          inputFingerprint = inputFingerprint ?? computeDistillationFingerprint(indexDb, { scope: domain || project || 'global', subtask: effSubtask });
+          inputFingerprint = inputFingerprint ?? computeDistillationFingerprint(indexDb, { scope: scopeKey, subtask: effSubtask, policyEpoch });
         }
       }
     } else if (effSubtask === 'relearn_audit') {
@@ -1742,6 +1995,8 @@ export function exportFinalLearningPack({
         const entryRows = touchedIds.size > 0
           ? collectScopeEntries({ indexDb, subtask: 'relearn_audit', entryIds: [...touchedIds], maxTargets })
           : [];
+        totalInScope = Number(entryRows._totalMatched ?? entryRows.length);
+        truncated = totalInScope > entryRows.length;
         scopePackData = buildScopePackTargets(entryRows, { indexDb, root, host, runtimeDir });
         auditScope = {
           runId: targetRunId,
@@ -1777,6 +2032,8 @@ export function exportFinalLearningPack({
       status: 'exported',
       recipientProfileId: resolvedRecipient?.id ?? null,
       scope: scopeSpec,
+      totalInScope,
+      truncated,
       inputFingerprint,
       targetVersions: scopePackData.targetVersions,
       targetAdverseObsHashes: scopePackData.targetAdverseObsHashes ?? {},
@@ -1798,9 +2055,11 @@ export function exportFinalLearningPack({
       status: 'exported',
       createdAt: new Date(now).toISOString(),
       scope: scopeSpec,
+      totalInScope,
+      truncated,
+      ...(truncated ? { truncatedWarning: `该作用域共有 ${totalInScope} 条，本次仅导出最近更新的 ${scopePackData.targets.length} 条；请勿据此作出全域已清理结论。` } : {}),
       targetCount: scopePackData.targets.length,
       scopeTargets: scopePackData.targets,
-      ...(scopePackData.relations.length ? { relations: scopePackData.relations } : {}),
       ...(Object.keys(scopePackData.targetPremises ?? {}).length ? { targetPremises: scopePackData.targetPremises } : {}),
       ...(scopePackData.timelinePeriods.length ? { timelinePeriods: scopePackData.timelinePeriods } : {}),
       ...(auditScope ? { auditScope } : {}),
@@ -1976,25 +2235,33 @@ export function settleFinalLearningPack({
       return { ok: true, idempotentReplay: true, settled: true, packId, receiptId: priorRcpt.receipt_id, commitId: priorRcpt.commit_id, subtask: manifest.subtask };
     }
     const ops = Array.isArray(parsed.operations) ? parsed.operations : [];
-    const outcome = String(parsed.outcome ?? (ops.length > 0 ? 'applied' : 'no_change'));
+    const escalations = Array.isArray(parsed.escalations) ? parsed.escalations : [];
+    const outcome = String(parsed.outcome ?? ((ops.length > 0 || escalations.length > 0) ? 'applied' : 'no_change'));
     if (!['applied', 'no_change', 'insufficient_evidence'].includes(outcome)) {
       return { ok: false, code: 'INVALID_RANGE_OUTCOME', outcome };
     }
-    if ((outcome === 'no_change' || outcome === 'insufficient_evidence') && ops.length > 0) {
+    if ((outcome === 'no_change' || outcome === 'insufficient_evidence') && (ops.length > 0 || escalations.length > 0)) {
       return {
         ok: false,
         code: 'CONTRADICTORY_RANGE_SUBMISSION',
-        message: `Range submission outcome "${outcome}" cannot include non-empty operations (${ops.length}).`,
+        message: `Range submission outcome "${outcome}" cannot include non-empty operations (${ops.length}) or escalations (${escalations.length}).`,
         outcome,
         operationCount: ops.length,
       };
     }
-    if (outcome === 'applied' && ops.length === 0) {
+    if (outcome === 'applied' && ops.length === 0 && escalations.length === 0) {
       return {
         ok: false,
         code: 'RANGE_APPLIED_WITHOUT_OPERATIONS',
-        message: 'Range submission outcome "applied" requires at least one operation.',
+        message: 'Range submission outcome "applied" requires at least one operation or escalation.',
         outcome,
+      };
+    }
+    if (typeof parsed.summary === 'string' && RAW_CONTROL_CHAR_RE.test(parsed.summary)) {
+      return {
+        ok: false,
+        code: 'INVALID_LATEX_OR_CONTROL_CHAR',
+        message: 'summary 包含未转义控制字符（如 \\u0008 / \\u000c），请检查 JSON 内 LaTeX 反斜杠双转义（\\\\frac、\\\\beta 等）。',
       };
     }
 
@@ -2087,7 +2354,415 @@ export function settleFinalLearningPack({
       return { stalePremises, opPremiseExpected };
     };
 
+    const aliasUpdates = {};
+    const batchDiscardIds = new Set(
+      ops
+        .filter((o) => o?.action === 'discard' || o?.action === 'merge_into')
+        .map((o) => String(o?.action === 'merge_into' ? (o?.sourceId || o?.id || '') : (o?.id || '')).trim())
+        .filter(Boolean),
+    );
+    const companionEvents = [];
+    const redirectedIds = new Set();
+
+    const verifyAndLoadRangeRefs = (rawRefs = [], entryId = '') => {
+      const normalized = (Array.isArray(rawRefs) ? rawRefs : []).map(normalizeEvidenceRef).filter(Boolean);
+      const unresolvedRefs = [];
+      const resolvedRefs = [];
+      const backingTexts = [];
+      for (const ref of normalized) {
+        const res = resolveOneEvidenceRef(ref, { indexDb, stateDb, root, recipientProfile: settleRecipient, policy, host, runtimeDir });
+        if (!res.ok) {
+          unresolvedRefs.push(res);
+          continue;
+        }
+        resolvedRefs.push(res);
+        if (res.space === 'corpus') {
+          const info = lookupCorpusInfo(indexDb, stateDb, root, res.id);
+          if (info?.text) backingTexts.push(info.text);
+        } else if (res.space === 'main') {
+          const loadedRef = loadCanonicalEntryForUpdate({ root, indexDb, id: res.id, version: res.version, host, runtimeDir });
+          if (loadedRef.body) backingTexts.push(`${loadedRef.meta?.title ?? ''}\n${loadedRef.body}`);
+        } else if (res.space === 'feedback' && indexDb) {
+          try {
+            const ev = indexDb.prepare('SELECT evidence FROM observation_events WHERE event_id = ? LIMIT 1').get(res.id);
+            if (ev?.evidence) backingTexts.push(String(ev.evidence));
+          } catch {}
+        }
+      }
+      if (unresolvedRefs.length > 0) {
+        return { ok: false, code: 'UNVERIFIED_RANGE_EVIDENCE', entryId, unresolvedRefs };
+      }
+      return { ok: true, resolvedRefs, backingTexts };
+    };
+
+    let cachedSessionReadBackingTexts = null;
+    const getSessionReadBackingTexts = () => {
+      if (cachedSessionReadBackingTexts !== null) return cachedSessionReadBackingTexts;
+      const out = [];
+      const seen = new Set();
+      for (const k of (Array.isArray(deliveredEvidenceKeys) ? deliveredEvidenceKeys : (deliveredEvidenceKeys instanceof Set ? [...deliveredEvidenceKeys] : []))) {
+        if (out.length >= 20) break;
+        const m = typeof k === 'string' ? k.match(/^(main|corpus):([^@]+)(?:@(.+))?$/) : null;
+        if (!m) continue;
+        const [, sp, rid, ver] = m;
+        const dk = `${sp}:${rid}`;
+        if (seen.has(dk)) continue;
+        seen.add(dk);
+        try {
+          if (sp === 'main') {
+            const loaded = loadCanonicalEntryForUpdate({ root, indexDb, id: rid, version: ver || undefined, host, runtimeDir });
+            if (loaded?.body) out.push(`${loaded.meta?.title ?? ''}\n${loaded.body}`);
+          } else if (sp === 'corpus') {
+            const info = lookupCorpusInfo(indexDb, stateDb, root, rid);
+            if (info?.text) out.push(info.text);
+          }
+        } catch {}
+      }
+      cachedSessionReadBackingTexts = out;
+      return out;
+    };
+
+    const loadSilentBasisTexts = (rawRefs = []) => {
+      const out = [];
+      const seen = new Set();
+      for (const raw of (Array.isArray(rawRefs) ? rawRefs : [])) {
+        if (out.length >= 12) break;
+        const ref = normalizeEvidenceRef(raw);
+        if (!ref) continue;
+        const dk = `${ref.space || 'corpus'}:${ref.id}`;
+        if (seen.has(dk)) continue;
+        seen.add(dk);
+        try {
+          const sp = ref.space || 'corpus';
+          if (sp === 'corpus') {
+            const info = lookupCorpusInfo(indexDb, stateDb, root, ref.id);
+            if (info?.text) out.push(info.text);
+          } else if (sp === 'main') {
+            const loaded = loadCanonicalEntryForUpdate({ root, indexDb, id: ref.id, version: ref.version || undefined, host, runtimeDir });
+            if (loaded?.body) out.push(`${loaded.meta?.title ?? ''}\n${loaded.body}`);
+          } else if (sp === 'feedback' && indexDb) {
+            const ev = indexDb.prepare('SELECT evidence FROM observation_events WHERE event_id = ? LIMIT 1').get(ref.id);
+            if (ev?.evidence) out.push(String(ev.evidence));
+          }
+        } catch {}
+      }
+      return out;
+    };
+
+    const verifyRangeMutationQuantitativeFacts = ({
+      nextBody,
+      origBody,
+      extraSourceTexts = [],
+      parameters = {},
+      existingBasis = [],
+      explicitRefs = [],
+      entryId = '',
+    }) => {
+      let explicitBacking = [];
+      if (Array.isArray(explicitRefs) && explicitRefs.length > 0) {
+        const refCheck = verifyAndLoadRangeRefs(explicitRefs, entryId);
+        if (!refCheck.ok) return refCheck;
+        explicitBacking = refCheck.backingTexts;
+      }
+      if (String(nextBody ?? '').trim() === String(origBody ?? '').trim()) {
+        return { ok: true };
+      }
+      const hasExplicitBacking = explicitBacking.length > 0;
+      const primarySources = hasExplicitBacking
+        ? [...explicitBacking, ...loadSilentBasisTexts(existingBasis), ...getSessionReadBackingTexts()]
+        : [String(origBody ?? ''), ...extraSourceTexts.filter(Boolean).map(String), ...loadSilentBasisTexts(existingBasis), ...getSessionReadBackingTexts()];
+      const preservedSources = hasExplicitBacking
+        ? [String(origBody ?? ''), ...extraSourceTexts.filter(Boolean).map(String)].filter((s) => s.trim().length > 0)
+        : [];
+      const sourceTexts = primarySources.filter((s) => s.trim().length > 0);
+      if (sourceTexts.length === 0 && preservedSources.length === 0) return { ok: true };
+      const fv = verifyQuantitativeFacts({
+        proposedContent: nextBody,
+        proposedParameters: parameters ?? {},
+        sourceTexts,
+        preservedSourceTexts: preservedSources,
+      });
+      if (fv.status === 'contradicted') {
+        return { ok: false, code: 'FACT_CONTRADICTION', entryId, contradictions: fv.contradictions, message: '修订内容与引用依据存在定量事实矛盾。' };
+      }
+      if (fv.status === 'insufficient_evidence') {
+        const realUnbacked = (fv.missingEvidence ?? []).filter((m) => (
+          m.kind === 'unbacked_measurement' && !/^-?[1-9]\/[2-9]$/.test(String(m.value ?? '').trim())
+        ));
+        if (realUnbacked.length > 0) {
+          return { ok: false, code: 'FACT_INSUFFICIENT_EVIDENCE', entryId, missingEvidence: realUnbacked, message: '修订内容包含已有正文与已读依据中未出现的定量测量值。' };
+        }
+      }
+      return { ok: true };
+    };
+
+    const sanitizeMergedSourceBody = (rawBody) => {
+      const lines = String(rawBody ?? '').trim().split('\n');
+      if (lines.length > 0 && /^#\s+/.test(lines[0])) {
+        lines.shift();
+        while (lines.length > 0 && !lines[0].trim()) lines.shift();
+      }
+      let inFence = false;
+      const out = lines.map((line) => {
+        if (/^(```|~~~)/.test(line.trim())) {
+          inFence = !inFence;
+          return line;
+        }
+        if (!inFence && /^##\s+/.test(line)) {
+          return `#${line}`;
+        }
+        return line;
+      });
+      return out.join('\n').trim();
+    };
+
+    const countNonWs = (s) => Array.from(String(s ?? '').replace(/\s+/g, '')).length;
+    const enforceRangeAntiDestruction = (origBodyText, nextBodyText, opObj, entryId) => {
+      const removedHeadings = Array.isArray(opObj.removedHeadings) ? [...opObj.removedHeadings] : [];
+      if (opObj.action === 'patch_revise' && Array.isArray(opObj.patchOps)) {
+        for (const po of opObj.patchOps) {
+          if (po?.op === 'delete_section' && po?.confirmDelete === true && po?.heading) {
+            removedHeadings.push(po.heading);
+          }
+        }
+      }
+      const oldCp = countNonWs(origBodyText);
+      const newCp = countNonWs(nextBodyText);
+      if (oldCp >= 400 && newCp < Math.floor(oldCp * 0.35)) {
+        return {
+          ok: false,
+          code: 'SHRINKAGE_GUARD_TRIGGERED',
+          entryId,
+          oldLength: oldCp,
+          newLength: newCp,
+          message: `正文严重缩水（${oldCp} -> ${newCp} 非空白字符，超过 65% 硬上限），已拦截。`,
+        };
+      }
+      const allowShrinkage = Boolean(opObj.allowShrink && String(opObj.shrinkReason || '').trim().length >= 6);
+      const guardRes = evaluateAntiDestructionGuards(origBodyText, nextBodyText, {
+        maxShrinkRatio: 0.25,
+        removedHeadings,
+        allowShrinkage,
+      });
+      if (!guardRes.ok) return { ...guardRes, entryId };
+      return { ok: true };
+    };
+
     for (const op of ops) {
+      if (op?.action === 'merge_into') {
+        const sourceId = String(op.sourceId || op.id || '').trim();
+        const targetId = String(op.targetId || '').trim();
+        if (!sourceId || !targetId || sourceId === targetId) {
+          return { ok: false, code: 'MISSING_OP_TARGET_ID', message: 'merge_into 需要不同的 sourceId 和 targetId。' };
+        }
+        if (!allowedIds.has(sourceId) || !allowedIds.has(targetId)) {
+          return { ok: false, code: 'OP_TARGET_OUT_OF_SCOPE', entryId: !allowedIds.has(sourceId) ? sourceId : targetId };
+        }
+        const srcLoaded = loadCanonicalEntryForUpdate({ root, indexDb, id: sourceId, version: targetVersions[sourceId], host, runtimeDir });
+        const tgtLoaded = loadCanonicalEntryForUpdate({ root, indexDb, id: targetId, version: targetVersions[targetId], host, runtimeDir });
+        if (!srcLoaded.row || !tgtLoaded.row) {
+          return { ok: false, code: 'TARGET_NOT_FOUND', entryId: !srcLoaded.row ? sourceId : targetId };
+        }
+        if (!isUserRuling && isUserProtectedEntry(tgtLoaded.row)) {
+          return {
+            ok: false,
+            code: 'PROTECTED_USER_INTENT_VIOLATION',
+            entryId: targetId,
+            message: '禁止通过 merge_into 直接修改 user_maintained 受保护目标条目；请通过 escalations[] 移交裁决。',
+          };
+        }
+        if (srcLoaded.row.form === 'cognition' || isUserProtectedEntry(srcLoaded.row)) {
+          return { ok: false, code: 'CANNOT_MERGE_PROTECTED_SOURCE', entryId: sourceId, message: '禁止合并 cognition 或受保护源条目。' };
+        }
+        const srcRed = validateFinalLearningStructuralRedLines({
+          existingRow: srcLoaded.row,
+          existingClaims: srcLoaded.claims,
+          proposedOp: { ...op, action: 'merge_into', _mergeRole: 'source' },
+          isUserRuling,
+          isRangeTask: true,
+        });
+        if (!srcRed.ok) {
+          return { ok: false, code: 'CANNOT_MERGE_PROTECTED_SOURCE', entryId: sourceId, violations: srcRed.violations };
+        }
+        const tgtRed = validateFinalLearningStructuralRedLines({
+          existingRow: tgtLoaded.row,
+          existingClaims: tgtLoaded.claims,
+          proposedOp: { ...op, action: 'revise', _mergeRole: 'target' },
+          isUserRuling,
+          isRangeTask: true,
+        });
+        if (!tgtRed.ok) {
+          return { ok: false, code: 'PROTECTED_USER_INTENT_VIOLATION', entryId: targetId, violations: tgtRed.violations };
+        }
+        if (
+          (op.expectedSourceVersion && String(op.expectedSourceVersion) !== srcLoaded.row.version)
+          || (op.expectedTargetVersion && String(op.expectedTargetVersion) !== tgtLoaded.row.version)
+          || (targetVersions[sourceId] && srcLoaded.row.version !== targetVersions[sourceId])
+          || (targetVersions[targetId] && tgtLoaded.row.version !== targetVersions[targetId])
+        ) {
+          blockedOps.push({ entryId: targetId, code: 'STALE_TARGET_VERSION', sourceId });
+          continue;
+        }
+        const srcTitle = String(srcLoaded.meta?.title ?? '').trim();
+        let nextTargetBody;
+        let mergeHasExplicitRewrite = false;
+        if (Array.isArray(op.patchOps) && op.patchOps.length > 0) {
+          const pr = applyMarkdownPatchOps(tgtLoaded.body, op.patchOps);
+          if (!pr.ok) return { ok: false, code: 'PATCH_REVISE_FAILED', entryId: targetId, message: pr.error };
+          nextTargetBody = pr.body;
+          mergeHasExplicitRewrite = true;
+        } else if (typeof op.content === 'string' && op.content.trim()) {
+          nextTargetBody = op.content;
+          mergeHasExplicitRewrite = true;
+        } else {
+          const cleanedSrc = sanitizeMergedSourceBody(srcLoaded.body);
+          const srcHeading = srcTitle && srcTitle !== sourceId ? `${srcTitle}（${sourceId}）` : sourceId;
+          nextTargetBody = `${String(tgtLoaded.body ?? '').trim()}\n\n## 合并来源：${srcHeading}\n${cleanedSrc}`.trim();
+        }
+        const guardM = enforceRangeAntiDestruction(tgtLoaded.body, nextTargetBody, { ...op, action: Array.isArray(op.patchOps) ? 'patch_revise' : 'revise' }, targetId);
+        if (!guardM.ok) return guardM;
+
+        const tgtClaims = Array.isArray(tgtLoaded.claims) ? tgtLoaded.claims : [];
+        const srcClaims = Array.isArray(srcLoaded.claims) ? srcLoaded.claims : [];
+        const mergedClaimsMap = new Map();
+        for (const c of [...tgtClaims, ...srcClaims]) {
+          const key = c?.claimId || sha256Canonical(c?.statement ?? '');
+          if (!mergedClaimsMap.has(key)) mergedClaimsMap.set(key, c);
+        }
+        const nextTargetClaims = Array.isArray(op.claims)
+          ? normalizeClaims(op.claims, tgtLoaded.row.verification ?? 'pending')
+          : [...mergedClaimsMap.values()];
+        const safetyM = validateFinalLearningContentSafety(nextTargetBody, nextTargetClaims, targetId);
+        if (!safetyM.ok) return safetyM;
+
+        if (mergeHasExplicitRewrite) {
+          const mergeExplicitRefs = [
+            ...(Array.isArray(op.basis) ? op.basis : []),
+            ...(Array.isArray(op.evidenceRefs) ? op.evidenceRefs : []),
+          ];
+          const mergeFactCheck = verifyRangeMutationQuantitativeFacts({
+            nextBody: nextTargetBody,
+            origBody: tgtLoaded.body,
+            extraSourceTexts: [srcLoaded.body],
+            parameters: op.parameters ?? tgtLoaded.meta?.parameters ?? {},
+            existingBasis: [
+              ...(Array.isArray(tgtLoaded.meta?.basis) ? tgtLoaded.meta.basis : []),
+              ...(Array.isArray(srcLoaded.meta?.basis) ? srcLoaded.meta.basis : []),
+            ],
+            explicitRefs: mergeExplicitRefs,
+            entryId: targetId,
+          });
+          if (!mergeFactCheck.ok) return mergeFactCheck;
+        }
+
+        const unionByJson = (a, b) => {
+          const seen = new Set();
+          const out = [];
+          for (const it of [...(Array.isArray(a) ? a : []), ...(Array.isArray(b) ? b : [])]) {
+            const k = sha256Canonical(it);
+            if (!seen.has(k)) { seen.add(k); out.push(it); }
+          }
+          return out;
+        };
+        const mergedBasis = unionByJson(tgtLoaded.meta?.basis, srcLoaded.meta?.basis);
+        const mergedTags = unionByJson(tgtLoaded.meta?.tags, srcLoaded.meta?.tags);
+        const inheritedAliases = [srcTitle, sourceId].filter((x) => x && x !== tgtLoaded.meta?.title && x !== targetId);
+        const mergedAliases = unionByJson(unionByJson(tgtLoaded.meta?.aliases, srcLoaded.meta?.aliases), inheritedAliases);
+        const mergedRelations = unionByJson(
+          [...(Array.isArray(tgtLoaded.meta?.relations) ? tgtLoaded.meta.relations : []), { type: 'supersedes', target: sourceId, reason: op.reason || 'merged duplicate' }],
+          (Array.isArray(srcLoaded.meta?.relations) ? srcLoaded.meta.relations : []).filter((r) => r?.target && r.type !== 'belongs_to' && r.target !== targetId && r.target !== sourceId),
+        );
+        const mergedFromList = [...new Set([...(Array.isArray(tgtLoaded.meta?.provenance?.mergedFrom) ? tgtLoaded.meta.provenance.mergedFrom : []), sourceId])];
+        const tgtMeta = normalizeSingleTrackMeta({
+          ...tgtLoaded.meta,
+          tags: mergedTags,
+          aliases: mergedAliases,
+          basis: mergedBasis,
+          relations: mergedRelations,
+          ...(op.title !== undefined ? { title: op.title } : {}),
+          ...(op.purpose !== undefined ? { purpose: op.purpose } : {}),
+          ...(op.parameters !== undefined ? { parameters: op.parameters } : {}),
+          previous: tgtLoaded.row.version,
+          baseVersion: tgtLoaded.row.version,
+          provenance: { ...(tgtLoaded.meta?.provenance ?? {}), lastRefinedBy: manifest.subtask, mergedFrom: mergedFromList, requestId: reqId, refinedAt: nowIso },
+        }, { id: targetId });
+        const renderedTgt = renderCanonicalMarkdown(tgtMeta, nextTargetBody, { claims: nextTargetClaims });
+        let srcSidecarAliases = [];
+        try {
+          srcSidecarAliases = readRetrievalAliases(root, { host, runtimeDir }).entries?.[sourceId] ?? [];
+        } catch {}
+        const inheritedSearchAliases = [
+          ...srcSidecarAliases,
+          ...(srcTitle && srcTitle !== tgtLoaded.meta?.title ? [srcTitle] : []),
+          ...(Array.isArray(op.searchAliases) ? op.searchAliases : []),
+        ].filter(Boolean);
+        if (inheritedSearchAliases.length > 0) {
+          aliasUpdates[targetId] = [...(aliasUpdates[targetId] ?? []), ...inheritedSearchAliases];
+        }
+        validOps.push({
+          tid: targetId,
+          snapshotOp: { kind: 'verified', id: targetId, content: renderedTgt.content },
+          expectedVersions: { [targetId]: tgtLoaded.row.version, [sourceId]: srcLoaded.row.version },
+          absentId: null,
+          recheckTrigger: null,
+        });
+        validOps.push({
+          tid: sourceId,
+          snapshotOp: { kind: 'delete_verified', id: sourceId },
+          expectedVersions: { [sourceId]: srcLoaded.row.version },
+          absentId: null,
+          recheckTrigger: null,
+        });
+
+        // Vault-wide reference redirect: rewrite memberships/basis/relations pointing to sourceId -> targetId
+        const allActive = indexDb.prepare(
+          "SELECT id, version, memberships_json, basis_json FROM entries WHERE space = 'main' AND lifecycle = 'active' AND publication = 'published'",
+        ).all();
+        const edgeRefs = indexDb.prepare("SELECT DISTINCT from_id FROM graph_edges WHERE space = 'main' AND to_id = ?").all(sourceId).map((r) => r.from_id);
+        const refCandidateIds = new Set(edgeRefs);
+        for (const r of allActive) {
+          const mems = parseJson(r.memberships_json, []);
+          const bs = parseJson(r.basis_json, []);
+          if (mems.some((m) => String(m?.id ?? m ?? '') === sourceId) || bs.some((b) => (b?.space || 'main') === 'main' && b?.id === sourceId)) {
+            refCandidateIds.add(r.id);
+          }
+        }
+        for (const refId of refCandidateIds) {
+          if (!refId || refId === sourceId || refId === targetId || batchDiscardIds.has(refId) || redirectedIds.has(refId)) continue;
+          const refLoaded = loadCanonicalEntryForUpdate({ root, indexDb, id: refId, host, runtimeDir });
+          if (!refLoaded.row) continue;
+          const rwMems = (Array.isArray(refLoaded.meta?.memberships) ? refLoaded.meta.memberships : []).map((m) =>
+            String(m?.id ?? m ?? '') === sourceId ? (typeof m === 'object' ? { ...m, id: targetId } : targetId) : m,
+          );
+          const rwBasis = (Array.isArray(refLoaded.meta?.basis) ? refLoaded.meta.basis : []).map((b) =>
+            b && (b.space || 'main') === 'main' && b.id === sourceId ? { ...b, id: targetId, version: renderedTgt.version } : b,
+          );
+          const rwRels = (Array.isArray(refLoaded.meta?.relations) ? refLoaded.meta.relations : [])
+            .map((rel) => (rel && rel.target === sourceId ? { ...rel, target: targetId } : rel))
+            .filter((rel) => rel && rel.target !== refId);
+          const dedupRels = unionByJson(rwRels, []);
+          const refMeta = normalizeSingleTrackMeta({
+            ...refLoaded.meta,
+            memberships: unionByJson(rwMems, []),
+            basis: unionByJson(rwBasis, []),
+            relations: dedupRels,
+            previous: refLoaded.row.version,
+            baseVersion: refLoaded.row.version,
+            provenance: { ...(refLoaded.meta?.provenance ?? {}), redirectedFrom: sourceId, redirectedTo: targetId, requestId: reqId, refinedAt: nowIso },
+          }, { id: refId });
+          const refRendered = renderCanonicalMarkdown(refMeta, refLoaded.body, { claims: refLoaded.claims });
+          redirectedIds.add(refId);
+          validOps.push({
+            tid: refId,
+            snapshotOp: { kind: 'verified', id: refId, content: refRendered.content },
+            expectedVersions: { [refId]: refLoaded.row.version },
+            absentId: null,
+            recheckTrigger: null,
+          });
+        }
+        continue;
+      }
+
       const tid = String(op?.id ?? '').trim();
       if (!tid) return { ok: false, code: 'MISSING_OP_TARGET_ID' };
       if (op.action === 'create') {
@@ -2098,20 +2773,66 @@ export function settleFinalLearningPack({
           blockedOps.push({ entryId: tid, code: 'STALE_PREMISE_VERSION', stalePremises });
           continue;
         }
+        const nextClaims = Array.isArray(op.claims) ? normalizeClaims(op.claims, 'pending') : [];
+        const createBody = op.content ?? '';
+        const safety = validateFinalLearningContentSafety(createBody, nextClaims, tid);
+        if (!safety.ok) return safety;
+
+        // P0-3: Verify basis & claim evidenceRefs exist AND run quantitative fact verification on create!
+        const allCreateRefs = [
+          ...(Array.isArray(op.basis) ? op.basis : []),
+          ...nextClaims.flatMap((c) => (Array.isArray(c?.evidenceRefs) ? c.evidenceRefs : [])),
+        ];
+        const allowUnbackedIdea = Boolean(op.allowUnbackedIdea === true && op.zone === 'idea');
+        if (allCreateRefs.length === 0 && !allowUnbackedIdea) {
+          return { ok: false, code: 'CREATE_MISSING_BASIS', entryId: tid, message: '范围任务 create 必须提供至少一条真实存在的 basis 或 evidenceRefs。' };
+        }
+        const refCheck = verifyAndLoadRangeRefs(allCreateRefs, tid);
+        if (!refCheck.ok) return refCheck;
+        if (refCheck.backingTexts.length > 0) {
+          const fv = verifyQuantitativeFacts({
+            proposedContent: createBody,
+            proposedParameters: op.parameters ?? {},
+            sourceTexts: refCheck.backingTexts,
+          });
+          if (fv.status === 'contradicted') {
+            return { ok: false, code: 'FACT_CONTRADICTION', entryId: tid, contradictions: fv.contradictions, message: '新建内容与引用依据存在定量事实矛盾。' };
+          }
+          if (fv.status === 'insufficient_evidence' && (fv.missingEvidence ?? []).some((m) => m.kind === 'unbacked_measurement')) {
+            return { ok: false, code: 'FACT_INSUFFICIENT_EVIDENCE', entryId: tid, missingEvidence: fv.missingEvidence, message: '新建内容包含引用依据中未出现的定量测量值。' };
+          }
+        }
+
         const meta = normalizeSingleTrackMeta({
           form: op.form ?? 'memory',
-          type: op.type ?? 'knowledge',
+          type: op.type ?? op.memType ?? 'knowledge',
           zone: op.zone ?? 'knowledge',
+          ...(op.cognitionKind !== undefined ? { cognitionKind: op.cognitionKind } : {}),
           knowledgeKind: op.knowledgeKind ?? 'concept',
           title: op.title ?? tid,
           purpose: op.purpose ?? '',
+          ...(op.tags !== undefined ? { tags: op.tags } : {}),
+          ...(op.aliases !== undefined ? { aliases: op.aliases } : {}),
+          ...(op.applicability !== undefined ? { applicability: op.applicability } : {}),
+          ...(op.parameters !== undefined ? { parameters: op.parameters } : {}),
+          ...(op.eventAt !== undefined ? { eventAt: op.eventAt } : {}),
+          ...(op.timelineModule !== undefined ? { timelineModule: op.timelineModule } : {}),
+          ...(op.track !== undefined ? { track: op.track } : {}),
+          ...(op.projectStatus !== undefined ? { projectStatus: op.projectStatus } : {}),
+          ...(op.ideaStatus !== undefined ? { ideaStatus: op.ideaStatus } : {}),
+          ...(op.currentStage !== undefined ? { currentStage: op.currentStage } : {}),
+          ...(op.nextStep !== undefined ? { nextStep: op.nextStep } : {}),
+          ...(op.openQuestions !== undefined ? { openQuestions: op.openQuestions } : {}),
           memberships: op.memberships ?? [],
           relations: op.relations ?? [],
           basis: op.basis ?? [],
           privacy: op.privacy ?? 'private',
           provenance: { createdBy: manifest.subtask, requestId: reqId, createdAt: nowIso },
         }, { id: tid });
-        const rendered = renderCanonicalMarkdown(meta, op.content ?? '', { claims: Array.isArray(op.claims) ? normalizeClaims(op.claims, 'pending') : [] });
+        const rendered = renderCanonicalMarkdown(meta, createBody, { claims: nextClaims });
+        if (Array.isArray(op.searchAliases) && op.searchAliases.length > 0) {
+          aliasUpdates[tid] = [...(aliasUpdates[tid] ?? []), ...op.searchAliases];
+        }
         validOps.push({
           tid,
           snapshotOp: { kind: 'verified', id: tid, content: rendered.content },
@@ -2127,9 +2848,14 @@ export function settleFinalLearningPack({
         root, indexDb, id: tid, version: targetVersions[tid], host, runtimeDir,
       });
       if (!existingRow) return { ok: false, code: 'TARGET_NOT_FOUND', entryId: tid };
-      const redLine = validateFinalLearningStructuralRedLines({ existingRow, existingClaims, proposedOp: op, isUserRuling });
-      if (!redLine.ok) {
-        return { ok: false, code: 'PROTECTED_USER_INTENT_VIOLATION', entryId: tid, violations: redLine.violations };
+      if (op.expectedVersion && String(op.expectedVersion) !== existingRow.version) {
+        blockedOps.push({
+          entryId: tid,
+          code: 'STALE_TARGET_VERSION',
+          expectedVersion: String(op.expectedVersion),
+          actualVersion: existingRow.version,
+        });
+        continue;
       }
       if (targetVersions[tid] && existingRow.version !== targetVersions[tid]) {
         blockedOps.push({
@@ -2153,6 +2879,10 @@ export function settleFinalLearningPack({
           continue;
         }
       }
+      const redLine = validateFinalLearningStructuralRedLines({ existingRow, existingClaims, proposedOp: op, isUserRuling, isRangeTask: true });
+      if (!redLine.ok) {
+        return { ok: false, code: 'PROTECTED_USER_INTENT_VIOLATION', entryId: tid, violations: redLine.violations };
+      }
       const { stalePremises, opPremiseExpected } = checkPremisesForOp({
         tid,
         op,
@@ -2167,6 +2897,19 @@ export function settleFinalLearningPack({
 
       const opExpectedVersions = { ...opPremiseExpected, [tid]: existingRow.version };
       if (op.action === 'discard') {
+        if (existingRow.form === 'cognition') {
+          return { ok: false, code: 'COGNITION_DISCARD_FORBIDDEN', entryId: tid, message: '禁止直接 discard core/domain/project 认知卡。' };
+        }
+        const orphanGuard = checkOrphanedBasisOnDiscard(indexDb, tid, { batchDiscardIds });
+        if (orphanGuard.blocked) {
+          return {
+            ok: false,
+            code: 'ORPHANED_BASIS_ON_DISCARD',
+            entryId: tid,
+            dependents: orphanGuard.dependents,
+            message: '存在存活依赖引用，禁止直接 discard；请改用 merge_into 合并并重定向引用。',
+          };
+        }
         validOps.push({
           tid,
           snapshotOp: { kind: 'delete_verified', id: tid },
@@ -2176,7 +2919,117 @@ export function settleFinalLearningPack({
         });
         continue;
       }
+
+      if (op.action === 'link_relations') {
+        const resolveRelTarget = (r) => String(r?.target ?? r?.targetId ?? r?.relationTarget ?? r?.id ?? '').trim();
+        const existingRels = Array.isArray(origMeta.relations) ? origMeta.relations : [];
+        const rmList = Array.isArray(op.removeRelations) ? op.removeRelations : [];
+        const addList = Array.isArray(op.addRelations) ? op.addRelations : [];
+        if (rmList.length === 0 && addList.length === 0) {
+          return { ok: false, code: 'INVALID_RELATION_PAYLOAD', entryId: tid, message: 'link_relations 必须提供非空 addRelations 或 removeRelations。' };
+        }
+        const rmKeySet = new Set();
+        for (const rm of rmList) {
+          const rType = String(rm?.type ?? '').trim();
+          const tgt = resolveRelTarget(rm);
+          if (!rType || !tgt) {
+            return { ok: false, code: 'INVALID_RELATION_PAYLOAD', entryId: tid, message: 'removeRelations 每项必须包含非空 type 与 target。' };
+          }
+          rmKeySet.add(`${rType}|${tgt}`);
+        }
+        let nextRels = existingRels.filter((r) => !rmKeySet.has(`${r?.type ?? ''}|${resolveRelTarget(r)}`));
+        const removedCount = existingRels.length - nextRels.length;
+        const seenKey = new Set(nextRels.map((r) => `${r?.type ?? ''}|${resolveRelTarget(r)}`));
+        let addedCount = 0;
+        for (const nr of addList) {
+          const tgt = resolveRelTarget(nr);
+          const rType = String(nr?.type ?? 'related_to').trim();
+          if (!tgt) {
+            return { ok: false, code: 'INVALID_RELATION_PAYLOAD', entryId: tid, message: 'addRelations 每项必须包含非空 target。' };
+          }
+          const existsTarget = creatingIds.has(tgt) || Boolean(loadEntryAndClaims(indexDb, tgt).row);
+          if (!existsTarget) {
+            return { ok: false, code: 'RELATION_TARGET_NOT_FOUND', entryId: tid, target: tgt, message: `relation target "${tgt}" 不存在。` };
+          }
+          const k = `${rType}|${tgt}`;
+          if (!seenKey.has(k)) {
+            seenKey.add(k);
+            nextRels.push({ type: rType, target: tgt, ...(nr?.reason ? { reason: nr.reason } : {}) });
+            addedCount += 1;
+          }
+        }
+        if (removedCount === 0 && addedCount === 0) {
+          return {
+            ok: false,
+            code: 'EMPTY_RELATION_OP',
+            entryId: tid,
+            message: 'link_relations 未产生任何实际关系变更（待删边不存在或待增边已存在），请核对后重试。',
+          };
+        }
+        const meta = normalizeSingleTrackMeta({
+          ...origMeta,
+          relations: nextRels,
+          previous: existingRow.version,
+          baseVersion: existingRow.version,
+          provenance: { ...(origMeta.provenance ?? {}), lastRefinedBy: manifest.subtask, requestId: reqId, refinedAt: nowIso },
+        }, { id: tid });
+        const rendered = renderCanonicalMarkdown(meta, origBody, { claims: existingClaims });
+        validOps.push({
+          tid,
+          snapshotOp: { kind: 'verified', id: tid, content: rendered.content },
+          expectedVersions: opExpectedVersions,
+          absentId: null,
+          recheckTrigger: null,
+        });
+        continue;
+      }
+
+      // eventAt monotonic lock (P0-1)
+      if (op.eventAt !== undefined && origMeta.eventAt && op.eventAt) {
+        const oldD = String(origMeta.eventAt).slice(0, 10);
+        const newD = String(op.eventAt).slice(0, 10);
+        if (/^\d{4}-\d{2}-\d{2}$/.test(oldD) && /^\d{4}-\d{2}-\d{2}$/.test(newD) && newD < oldD && op.allowEventAtRewind !== true) {
+          return {
+            ok: false,
+            code: 'EVENT_AT_REWIND_BLOCKED',
+            entryId: tid,
+            oldEventAt: oldD,
+            newEventAt: newD,
+            message: `禁止将 eventAt 从 ${oldD} 回退到 ${newD}。`,
+          };
+        }
+      }
+
+      // Silent claims wipe guard (P0-1)
+      if (existingClaims.length > 0 && Array.isArray(op.claims) && op.claims.length === 0 && !op.allowClearClaims) {
+        return {
+          ok: false,
+          code: 'SILENT_CLAIMS_WIPE_BLOCKED',
+          entryId: tid,
+          message: '禁止在未显式声明 allowClearClaims 时静默清空原有 claims[]。',
+        };
+      }
+
+      let nextBody = op.action === 'patch_meta' ? origBody : (op.content ?? origBody);
+      if (op.action === 'patch_revise') {
+        const patchOps = Array.isArray(op.patchOps) ? op.patchOps : (Array.isArray(op.patches) ? op.patches : null);
+        if (!patchOps || patchOps.length === 0) {
+          return { ok: false, code: 'PATCH_REVISE_FAILED', entryId: tid, message: 'patch_revise 必须提供非空 patchOps 数组。' };
+        }
+        const patchRes = applyMarkdownPatchOps(origBody, patchOps);
+        if (!patchRes.ok) {
+          return { ok: false, code: 'PATCH_REVISE_FAILED', entryId: tid, message: patchRes.error || 'patch_revise failed', details: patchRes };
+        }
+        nextBody = patchRes.body;
+      }
       const nextClaims = Array.isArray(op.claims) ? normalizeClaims(op.claims, existingRow.verification ?? 'pending') : existingClaims;
+      const safety = validateFinalLearningContentSafety(nextBody, nextClaims, tid);
+      if (!safety.ok) return safety;
+      if (op.action === 'revise' || op.action === 'patch_revise') {
+        const guardRes = enforceRangeAntiDestruction(origBody, nextBody, op, tid);
+        if (!guardRes.ok) return guardRes;
+      }
+
       const meta = normalizeSingleTrackMeta({
         ...origMeta,
         ...(op.title !== undefined ? { title: op.title } : {}),
@@ -2189,11 +3042,61 @@ export function settleFinalLearningPack({
         ...(op.relations !== undefined ? { relations: op.relations } : {}),
         ...(op.basis !== undefined ? { basis: op.basis } : {}),
         ...(op.openQuestions !== undefined ? { openQuestions: op.openQuestions } : {}),
+        ...(op.knowledgeKind !== undefined ? { knowledgeKind: op.knowledgeKind } : {}),
+        ...(op.eventAt !== undefined ? { eventAt: op.eventAt } : {}),
+        ...(op.timelineModule !== undefined ? { timelineModule: op.timelineModule } : {}),
+        ...(op.track !== undefined ? { track: op.track } : {}),
+        ...(op.ideaStatus !== undefined ? { ideaStatus: op.ideaStatus } : {}),
+        ...(op.falsifiedReason !== undefined ? { falsifiedReason: op.falsifiedReason } : {}),
+        ...(op.currentStage !== undefined ? { currentStage: op.currentStage } : {}),
+        ...(op.nextStep !== undefined ? { nextStep: op.nextStep } : {}),
         previous: existingRow.version,
         baseVersion: existingRow.version,
         provenance: { ...(origMeta.provenance ?? {}), lastRefinedBy: manifest.subtask, requestId: reqId, refinedAt: nowIso },
       }, { id: tid });
-      const rendered = renderCanonicalMarkdown(meta, op.content ?? origBody, { claims: nextClaims });
+      const consistency = verifyRevisionStructuredConsistency({
+        oldBody: origBody,
+        newBody: nextBody,
+        oldParameters: origMeta.parameters ?? {},
+        proposedParameters: meta.parameters ?? {},
+        parametersExplicitlyProvided: op.parameters !== undefined,
+        oldClaims: existingClaims,
+        proposedClaims: nextClaims,
+        claimsExplicitlyProvided: Array.isArray(op.claims),
+      });
+      if (Array.isArray(consistency?.conflicts) && consistency.conflicts.length > 0) {
+        return {
+          ok: false,
+          code: 'REVISION_STRUCTURED_INCONSISTENCY',
+          entryId: tid,
+          conflicts: consistency.conflicts,
+          message: '正文修改后与 parameters/claims 存在数值不一致，请同步更新。',
+        };
+      }
+      // P0-3: Verify evidence refs & quantitative facts on revise/patch_revise (even when basis is omitted!)
+      const explicitUpdateRefs = [
+        ...(Array.isArray(op.basis) ? op.basis : []),
+        ...(Array.isArray(op.evidenceRefs) ? op.evidenceRefs : []),
+        ...(Array.isArray(op.claims) ? op.claims.flatMap((c) => (Array.isArray(c?.evidenceRefs) ? c.evidenceRefs : [])) : []),
+      ];
+      if (op.action !== 'patch_meta') {
+        const updateFactCheck = verifyRangeMutationQuantitativeFacts({
+          nextBody,
+          origBody,
+          parameters: op.parameters ?? origMeta.parameters ?? {},
+          existingBasis: Array.isArray(origMeta.basis) ? origMeta.basis : [],
+          explicitRefs: explicitUpdateRefs,
+          entryId: tid,
+        });
+        if (!updateFactCheck.ok) return updateFactCheck;
+      } else if (explicitUpdateRefs.length > 0) {
+        const refCheck = verifyAndLoadRangeRefs(explicitUpdateRefs, tid);
+        if (!refCheck.ok) return refCheck;
+      }
+      const rendered = renderCanonicalMarkdown(meta, nextBody, { claims: nextClaims });
+      if (Array.isArray(op.searchAliases) && op.searchAliases.length > 0) {
+        aliasUpdates[tid] = [...(aliasUpdates[tid] ?? []), ...op.searchAliases];
+      }
       const recheckTrigger = (op.breaksPremise || (Array.isArray(op.invalidatesClaims) && op.invalidatesClaims.length > 0))
         ? { sourceId: tid, prevVersion: existingRow.version, nextVersion: rendered.version, affectedClaims: op.invalidatesClaims ?? [] }
         : null;
@@ -2221,6 +3124,50 @@ export function settleFinalLearningPack({
       };
     }
 
+    // Range-task escalations[] -> companion review_cases(status='pending_final')
+    const deviceIdForEsc = getDeviceId(host);
+    for (let ei = 0; ei < escalations.length; ei++) {
+      const esc = escalations[ei];
+      const tIds = Array.isArray(esc?.targetIds) ? esc.targetIds.filter(Boolean) : (esc?.id ? [esc.id] : []);
+      if (tIds.length === 0) continue;
+      const escId = `esc-fl-${sha256Canonical([reqId, ei, tIds]).slice(0, 14)}`;
+      const existingVers = {};
+      for (const etid of tIds) {
+        const erow = loadEntryAndClaims(indexDb, etid).row;
+        if (erow?.version) existingVers[etid] = erow.version;
+      }
+      const escSig = sha256Canonical({ kind: 'escalation', escId, tIds, evidence: esc.evidence ?? '' });
+      const evId = computeEventId({ deviceId: deviceIdForEsc, feedbackId: escId, parentEventIds: [], signature: escSig, observedAt: now });
+      companionEvents.push({
+        schema: 'ym-ledger-event-v1',
+        kind: 'escalation',
+        eventId: evId,
+        feedbackId: escId,
+        parentEventIds: [],
+        feedbackRevision: 1,
+        boundCommitId: null,
+        deviceId: deviceIdForEsc,
+        reviewId: escId,
+        escalationId: escId,
+        id: tIds[0],
+        existingVersion: existingVers[tIds[0]] ?? null,
+        targetIds: tIds,
+        existingVersions: existingVers,
+        escalationKind: esc.escalationKind || 'user_maintained_challenge',
+        flagType: esc.escalationKind || 'user_maintained_challenge',
+        evidence: String(esc.evidence || parsed.summary || 'range task escalation'),
+        direction: 'final_learning',
+        sources: Array.isArray(esc.sources) ? esc.sources : [],
+        proposedOps: Array.isArray(esc.proposedOps) ? esc.proposedOps : [],
+        dependencyImpact: {},
+        status: 'pending_final',
+        caseVersion: 1,
+        createdAt: now,
+        signature: escSig,
+        observedAt: now,
+      });
+    }
+
     const snapshotOps = validOps.map((v) => v.snapshotOp);
     const expectedVersions = {};
     for (const v of validOps) Object.assign(expectedVersions, v.expectedVersions);
@@ -2228,11 +3175,11 @@ export function settleFinalLearningPack({
     const recheckTriggers = validOps.map((v) => v.recheckTrigger).filter(Boolean);
 
     let commitResult = null;
-    if (snapshotOps.length > 0) {
+    if (snapshotOps.length > 0 || companionEvents.length > 0) {
       try {
         commitResult = commitSnapshot({
           root, stateDb, requestId: reqId, taskId: manifest.taskId ?? `pack:${packId}`, txKind: manifest.subtask,
-          operations: snapshotOps, expectedVersions, expectedAbsentIds, payloadHash, host, runtimeDir, now,
+          operations: snapshotOps, companionEvents, expectedVersions, expectedAbsentIds, payloadHash, host, runtimeDir, now,
         });
       } catch (err) {
         if (err?.code === 'SNAPSHOT_CONFLICT' || err?.code === 'VERSION_CONFLICT' || err?.code === 'EXPECTED_ABSENT_CONFLICT') {
@@ -2241,6 +3188,12 @@ export function settleFinalLearningPack({
         throw err;
       }
       materializeIndex(root, stateDb, indexDb, { includeCorpus: false, host, runtimeDir, now });
+      if (Object.keys(aliasUpdates).length > 0) {
+        try {
+          batchUpsertAliases(root, stateDb, aliasUpdates, { now, host, runtimeDir });
+          refreshAliasIndex(root, stateDb, indexDb, { host, runtimeDir, now });
+        } catch {}
+      }
     }
     const isPartial = Boolean(allowPartial && blockedOps.length > 0);
     const finalOutcome = isPartial ? 'partial' : outcome;
@@ -2250,21 +3203,49 @@ export function settleFinalLearningPack({
     stateDb.prepare(`
       INSERT OR IGNORE INTO learning_receipts (receipt_id, request_id, payload_hash, run_id, task_id, commit_id, results_json, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(receiptId, reqId, payloadHash, manifest.runId ?? null, manifest.taskId ?? `pack:${packId}`, commitResult?.commitId ?? null, JSON.stringify({ subtask: manifest.subtask, outcome: finalOutcome, summary: parsed.summary ?? '', committed: committedIds, ...(blockedOps.length ? { blockedOps } : {}) }), now);
+    `).run(receiptId, reqId, payloadHash, manifest.runId ?? null, manifest.taskId ?? `pack:${packId}`, commitResult?.commitId ?? null, JSON.stringify({ subtask: manifest.subtask, outcome: finalOutcome, summary: parsed.summary ?? '', committed: committedIds, escalationsCreated: companionEvents.length, ...(blockedOps.length ? { blockedOps } : {}) }), now);
 
     for (const rt of recheckTriggers) {
       try { enqueueDownstreamRecheck(stateDb, indexDb, { originCommitId: commitResult?.commitId ?? reqId, ...rt, now }); } catch {}
     }
-    // Only advance distillation fingerprint AFTER full successful settlement (failed/partial runs never advance!)
-    if (!isPartial && manifest.subtask === 'domain_distillation' && manifest.inputFingerprint) {
+    // P0-5: NEVER advance scope fingerprint when pack was truncated!
+    if (!isPartial && manifest.subtask === 'vault_atlas_synthesis') {
       try {
+        saveFinalLearningBaseline(stateDb, { entryVersions: collectActiveEntryVersionsMap(indexDb), now });
+      } catch {}
+    } else if (!isPartial && !manifest.truncated && (manifest.subtask === 'domain_distillation' || manifest.subtask === 'cross_period_synthesis') && (manifest.inputFingerprint || committedIds.length > 0)) {
+      try {
+        const fpScope = manifest.scope?.domain || manifest.scope?.project || 'global';
+        const fpEpoch = DISTILLATION_SCHEMA_VERSION;
+        const nextFp = committedIds.length > 0
+          ? computeDistillationFingerprint(indexDb, { scope: fpScope, subtask: manifest.subtask, policyEpoch: fpEpoch })
+          : manifest.inputFingerprint;
+        const scopedVers = {};
+        if (fpScope !== 'global') {
+          const allAct = indexDb.prepare("SELECT id, version, knowledge_kind, memberships_json, tags_json FROM entries WHERE space = 'main' AND lifecycle = 'active' AND publication = 'published'").all();
+          for (const e of allAct) {
+            if (entryMatchesFinalScope(e, { scope: fpScope, subtask: manifest.subtask })) {
+              scopedVers[e.id] = String(e.version ?? '');
+            }
+          }
+        }
         saveDistillationFingerprint(stateDb, {
-          scope: manifest.scope?.domain || 'global',
-          subtask: 'domain_distillation',
-          fingerprint: manifest.inputFingerprint,
+          scope: fpScope,
+          subtask: manifest.subtask,
+          fingerprint: nextFp,
+          ...(Object.keys(scopedVers).length > 0 ? { entryVersions: scopedVers } : {}),
           now,
         });
       } catch {}
+    }
+    if (!isPartial && manifest.subtask === 'relearn_audit') {
+      const auditedRunId = manifest.runId || manifest.scope?.runId || null;
+      if (auditedRunId) {
+        try {
+          stateDb.prepare('INSERT OR REPLACE INTO runtime_kv(key, value_json, updated_at) VALUES (?, ?, ?)')
+            .run(`relearn_audited:${auditedRunId}`, JSON.stringify({ runId: auditedRunId, packId, outcome: finalOutcome, receiptId, auditedAt: now }), now);
+        } catch {}
+      }
     }
     const updatedManifest = { ...manifest, status: finalStatus, settledAt: isPartial ? null : now, receiptId, commitId: commitResult?.commitId ?? null, outcome: finalOutcome, ...(blockedOps.length ? { blockedOps } : {}) };
     stateDb.prepare('INSERT OR REPLACE INTO runtime_kv(key, value_json, updated_at) VALUES (?, ?, ?)')

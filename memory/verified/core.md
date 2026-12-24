@@ -1,5 +1,5 @@
 ---
-{"form":"cognition","cognitionKind":"core","zone":"self","privacy":"framework","title":"核心认知与 5+1 个人记忆入口","purpose":"YM-memory 1.0.0-beta.1 起步模板入口"}
+{"form":"cognition","cognitionKind":"core","zone":"self","privacy":"framework","title":"核心认知与 5+1 个人记忆入口","purpose":"YM-memory 1.0.0-beta.2 起步模板入口"}
 ---
 # 核心认知与 5+1 个人记忆入口
 

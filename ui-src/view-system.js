@@ -453,6 +453,77 @@
           el('div', { className: 'ym-muted', textContent: '提示：④ 强模型阶段（sovereign_synthesis / timeline_consolidation / knowledge_distillation）按 stage2Backend 路由（auto / deepseek_max / external_profile / work_model）。' }),
         ]),
         (() => {
+          const ff = STATE.finalLearnForm || (STATE.finalLearnForm = { subtask: 'vault_atlas_synthesis', domain: '', project: '', sched: null, radar: null });
+          const drFl = (STATE.snapshot && STATE.snapshot.dreaming && STATE.snapshot.dreaming.finalLearningSchedule) || ff.sched || null;
+          return el('section', { className: 'ym-card' }, [
+            el('div', { className: 'ym-between' }, [
+              el('h3', { className: 'ym-h3', textContent: '④ 强模型最终学习（方案 C 统一入口）' }),
+              drFl ? badge((drFl.available ? (drFl.backend + (drFl.profileId ? ' · ' + drFl.profileId : '')) : '未绑定'), drFl.available ? 'ok' : 'warn') : badge('全库图谱 / 裁决 / 精炼 / 综合 / 审计', 'info'),
+            ]),
+            el('div', { className: 'ym-grid-3' }, [
+              el('label', { className: 'ym-field' }, [
+                el('span', { textContent: '子任务 (subtask)' }),
+                el('select', { className: 'ym-sel', value: ff.subtask, onChange: (e) => { ff.subtask = e.target.value; triggerRender(); } }, [
+                  ['vault_atlas_synthesis', '全库冻结图谱综合 (vault_atlas_synthesis)'],
+                  ['domain_distillation', '领域知识精炼 (domain_distillation)'],
+                  ['cross_period_synthesis', '跨期综合梳理 (cross_period_synthesis)'],
+                  ['adjudication', '冲突裁决 (adjudication)'],
+                  ['relearn_audit', '重学审计 (relearn_audit)'],
+                ].map(([v, l]) => el('option', { value: v, textContent: l }))),
+              ]),
+              el('label', { className: 'ym-field' }, [
+                el('span', { textContent: '领域 ID（可选）' }),
+                el('input', { type: 'text', className: 'ym-inp', value: ff.domain, placeholder: '留空自动轮转', onInput: (e) => { ff.domain = e.target.value; } }),
+              ]),
+              el('label', { className: 'ym-field' }, [
+                el('span', { textContent: '项目 ID（可选）' }),
+                el('input', { type: 'text', className: 'ym-inp', value: ff.project, placeholder: '留空自动轮转', onInput: (e) => { ff.project = e.target.value; } }),
+              ]),
+            ]),
+            el('div', { className: 'ym-row' }, [
+              el('button', {
+                type: 'button', className: 'ym-btn ym-btn-sm',
+                onClick: async () => {
+                  try {
+                    const res = await callTool('ym_final_learning_pack', { action: 'check_schedule' });
+                    ff.sched = (res && res._meta && res._meta.schedule) || (res && res.schedule) || null;
+                    showToast('排期状态：' + ((ff.sched && ff.sched.reason) || 'ok'));
+                    triggerRender();
+                  } catch (err) { showToast('检查排期失败：' + err.message); }
+                },
+              }, '检查排期'),
+              el('button', {
+                type: 'button', className: 'ym-btn ym-btn-sm',
+                onClick: async () => {
+                  try {
+                    const args = { action: 'export_pack', subtask: ff.subtask };
+                    if (ff.domain.trim()) args.domain = ff.domain.trim();
+                    if (ff.project.trim()) args.project = ff.project.trim();
+                    const res = await callTool('ym_final_learning_pack', args);
+                    const pk = (res && res._meta && res._meta.pack) || (res && res.pack) || null;
+                    showToast(pk ? ('已导出任务包 ' + pk.packId + '（' + (pk.targetCount || pk.caseCount || 0) + ' 项）') : '无待导出目标');
+                  } catch (err) { showToast('导出失败：' + err.message); }
+                },
+              }, '导出任务包'),
+              el('button', {
+                type: 'button', className: 'ym-btn ym-btn-sm ym-btn-primary',
+                onClick: () => showConfirm('运行强模型最终学习', '确认调用强模型执行 ' + ff.subtask + '？', async () => {
+                  try {
+                    const args = { action: 'run_auto', subtask: ff.subtask, force: true, confirmed: true };
+                    if (ff.domain.trim()) args.domain = ff.domain.trim();
+                    if (ff.project.trim()) args.project = ff.project.trim();
+                    const res = await callTool('ym_final_learning_pack', args);
+                    const out = (res && res._meta) || res || {};
+                    showToast(out.started ? ('已启动强模型任务：' + (out.subtask || ff.subtask)) : ('未启动：' + (out.reason || out.status || '')));
+                    if (g.ymRefreshAll) g.ymRefreshAll();
+                  } catch (err) { showToast('启动失败：' + err.message); }
+                }),
+              }, '强模型自动执行'),
+            ]),
+            drFl ? el('div', { className: 'ym-muted', style: 'font-size:11.5px;margin-top:4px', textContent: '状态：' + (drFl.reason || 'idle') + ' · 今日周期 ' + (drFl.periodicRunsToday || 0) + '/' + (drFl.maxRunsPerDay || 2) + (drFl.dueStage ? (' · 待跑：' + drFl.dueStage.subtask + (drFl.dueStage.scopeKey ? ('/' + drFl.dueStage.scopeKey) : '')) : '') }) : null,
+          ]);
+        })(),
+        (() => {
           const rf = STATE.relearnForm || (STATE.relearnForm = { project: '', since: '', includeSkipped: false, preview: null });
           const rpv = rf.preview;
           return el('section', { className: 'ym-card' }, [
@@ -582,7 +653,7 @@
               el('tbody', null, recentTasks.slice(0, 12).map((t) => {
                 const canResume = ['partial', 'failed', 'blocked', 'cancelled'].includes(t.status);
                 return el('tr', null, [
-                  el('td', { className: 'ym-mono', textContent: t.mode || '' }),
+                  el('td', { className: 'ym-mono', textContent: t.subtask ? ((t.mode || '') + ' · ' + t.subtask) : (t.mode || '') }),
                   el('td', { className: 'ym-mono', textContent: t.profileId || '' }),
                   el('td', null, badge(t.status || '', t.status === 'completed' ? 'ok' : t.status === 'failed' || t.status === 'unconfirmed_hold' ? 'bad' : 'warn')),
                   el('td', { className: 'ym-mono', textContent: (t.completedCount || 0) + '/' + (t.targetCount || 0) }),
@@ -1395,6 +1466,40 @@
       const inpInterval = el('input', { type: 'number', className: 'ym-inp', value: String(trig.intervalMinutes || 180) });
       const inpIdle = el('input', { type: 'number', className: 'ym-inp', value: String(trig.idleMinutes ?? 20) });
       const inpCool = el('input', { type: 'number', className: 'ym-inp', value: String(trig.cooldownMinutes ?? 60) });
+      const flCfg = dr.finalLearning || {};
+      const flSched = dr.finalLearningSchedule || {};
+      const chkFlEnabled = el('input', { type: 'checkbox', checked: Boolean(flCfg.enabled) });
+      const selFlBackend = el('select', { className: 'ym-sel', value: dr.stage2Backend || 'auto' }, [
+        el('option', { value: 'auto', textContent: 'auto（有档案自动调度）' }),
+        el('option', { value: 'external_profile', textContent: 'external_profile（指定强档案）' }),
+        el('option', { value: 'deepseek_max', textContent: 'deepseek_max（DS max）' }),
+        el('option', { value: 'work_model', textContent: 'work_model（仅工作模型包）' }),
+      ]);
+      const selFlProf = el('select', { className: 'ym-sel', value: dr.sovereignProfile || '' }, [
+        el('option', { value: '', textContent: '未绑定' }),
+        ...profiles.map((p) => el('option', { value: p.config.id, textContent: p.config.id + ' · ' + p.config.model })),
+      ]);
+      const selFlMode = el('select', { className: 'ym-sel', value: flCfg.scheduleMode || 'daily' }, [
+        el('option', { value: 'daily', textContent: '每天定点 (daily)' }),
+        el('option', { value: 'interval', textContent: '固定间隔 (interval)' }),
+      ]);
+      const selFlPeriodic = el('select', { className: 'ym-sel', value: flCfg.periodicMode || 'vault_atlas' }, [
+        el('option', { value: 'vault_atlas', textContent: 'vault_atlas（方案 C：全库冻结图谱）' }),
+        el('option', { value: 'scope_rotation', textContent: 'scope_rotation（按域/项目轮转）' }),
+      ]);
+      const inpFlDailyAt = el('input', { type: 'text', className: 'ym-inp', value: flCfg.dailyAt || '03:30', placeholder: '03:30' });
+      const inpFlIntHr = el('input', { type: 'number', className: 'ym-inp', value: String(flCfg.intervalHours ?? 24) });
+      const inpFlCoolHr = el('input', { type: 'number', className: 'ym-inp', value: String(flCfg.cooldownHours ?? 168) });
+      const inpFlMinChg = el('input', { type: 'number', className: 'ym-inp', value: String(flCfg.minChangedEntries ?? 8) });
+      const inpFlMinP = el('input', { type: 'number', className: 'ym-inp', value: String(flCfg.minPressureScore ?? 30) });
+      const inpFlMaxMonth = el('input', { type: 'number', className: 'ym-inp', value: String(flCfg.maxRunsPerMonth ?? 4) });
+      const inpFlBudget = el('input', { type: 'number', className: 'ym-inp', value: String(flCfg.monthlyBudgetSoftUsd ?? 10) });
+      const inpFlMaxDay = el('input', { type: 'number', className: 'ym-inp', value: String(flCfg.maxRunsPerDay ?? 1) });
+      const inpFlMaxTgt = el('input', { type: 'number', className: 'ym-inp', value: String(flCfg.maxTargetsPerRun ?? 25) });
+      const chkFlAdj = el('input', { type: 'checkbox', checked: flCfg.autoAdjudication !== false });
+      const chkFlDist = el('input', { type: 'checkbox', checked: flCfg.autoDistillation !== false });
+      const chkFlSyn = el('input', { type: 'checkbox', checked: flCfg.autoSynthesis !== false });
+      const chkFlAud = el('input', { type: 'checkbox', checked: flCfg.autoRelearnAudit !== false });
       body = el('div', { style: 'display:flex;flex-direction:column;gap:12px' }, [
         el('section', { className: 'ym-card' }, [
           el('div', { className: 'ym-between' }, [
@@ -1457,6 +1562,111 @@
                 } catch (err) { showToast(err.message); }
               },
             }, '关闭自动学习'),
+          ]),
+        ]),
+        el('section', { className: 'ym-card' }, [
+          el('div', { className: 'ym-between' }, [
+            el('h3', { className: 'ym-h3', textContent: '强模型自动学习（方案 C · 最终学习）' }),
+            el('div', { className: 'ym-row' }, [
+              badge(flSched.available ? ((flSched.backend || 'auto') + (flSched.profileId ? ' · ' + flSched.profileId : '')) : '不可用', flSched.available ? 'ok' : 'warn'),
+              badge(flCfg.enabled ? '周期已启用' : '周期未启用', flCfg.enabled ? 'ok' : ''),
+              badge(flSched.hasBaseline ? '基线已标定' : '未标定基线', flSched.hasBaseline ? 'ok' : 'warn'),
+              badge('本月 $' + Number(flSched.monthlyFinalSpendUsd || 0).toFixed(2) + '/$' + Number(flSched.monthlyBudgetSoftUsd ?? flCfg.monthlyBudgetSoftUsd ?? 10).toFixed(0), 'info'),
+            ]),
+          ]),
+          el('div', { className: 'ym-muted', style: 'font-size:11.5px', textContent: '状态：' + (flSched.reason || 'idle') + (flSched.radarSummary ? (' · L0 压力分 P=' + flSched.radarSummary.pressureScore + '（变动 ' + flSched.radarSummary.deltaChangedCount + ' 条）') : '') + ' · 本月 ' + (flSched.periodicRunsThisMonth || 0) + '/' + (flSched.maxRunsPerMonth || flCfg.maxRunsPerMonth || 4) + ' 次' }),
+          el('label', { className: 'ym-row', style: 'font-size:11.5px;cursor:pointer' }, [
+            chkFlEnabled,
+            el('span', { textContent: '启用周期强模型自动学习（L0 雷达门控 + 独立低频调度，不随 3 分钟快速触发器空跑）' }),
+          ]),
+          el('div', { className: 'ym-grid-3' }, [
+            el('label', { className: 'ym-field' }, [el('span', { textContent: '周期策略 (periodicMode)' }), selFlPeriodic]),
+            el('label', { className: 'ym-field' }, [el('span', { textContent: '强模型后端 (stage2Backend)' }), selFlBackend]),
+            el('label', { className: 'ym-field' }, [el('span', { textContent: '强模型档案 (sovereignProfile)' }), selFlProf]),
+            el('label', { className: 'ym-field' }, [el('span', { textContent: '触发模式' }), selFlMode]),
+            el('label', { className: 'ym-field' }, [el('span', { textContent: '每天时刻 (HH:MM)' }), inpFlDailyAt]),
+            el('label', { className: 'ym-field' }, [el('span', { textContent: '冷却 (小时)' }), inpFlCoolHr]),
+            el('label', { className: 'ym-field' }, [el('span', { textContent: '最小变动条目数' }), inpFlMinChg]),
+            el('label', { className: 'ym-field' }, [el('span', { textContent: '最小压力分 P' }), inpFlMinP]),
+            el('label', { className: 'ym-field' }, [el('span', { textContent: '月预算软上限 ($)' }), inpFlBudget]),
+            el('label', { className: 'ym-field' }, [el('span', { textContent: '每月周期上限 (次)' }), inpFlMaxMonth]),
+            el('label', { className: 'ym-field' }, [el('span', { textContent: '每日周期上限 (次)' }), inpFlMaxDay]),
+            el('label', { className: 'ym-field' }, [el('span', { textContent: '单次目标/深读上限' }), inpFlMaxTgt]),
+          ]),
+          el('div', { className: 'ym-row', style: 'flex-wrap:wrap;gap:12px;font-size:11.5px' }, [
+            el('label', { className: 'ym-row', style: 'gap:4px;cursor:pointer' }, [chkFlAdj, '自动裁决']),
+            el('label', { className: 'ym-row', style: 'gap:4px;cursor:pointer' }, [chkFlDist, '领域精炼']),
+            el('label', { className: 'ym-row', style: 'gap:4px;cursor:pointer' }, [chkFlSyn, '跨期综合']),
+            el('label', { className: 'ym-row', style: 'gap:4px;cursor:pointer' }, [chkFlAud, '重学审计']),
+          ]),
+          el('div', { className: 'ym-row' }, [
+            el('button', {
+              type: 'button', className: 'ym-btn ym-btn-primary',
+              onClick: async () => {
+                try {
+                  await callTool('ym_dreaming_update', {
+                    action: 'save',
+                    config: {
+                      stage2Backend: selFlBackend.value,
+                      sovereignProfile: selFlProf.value || null,
+                      finalLearning: {
+                        enabled: Boolean(chkFlEnabled.checked),
+                        periodicMode: selFlPeriodic.value,
+                        scheduleMode: selFlMode.value,
+                        dailyAt: inpFlDailyAt.value.trim() || '03:30',
+                        intervalHours: Number(inpFlIntHr.value) || 24,
+                        cooldownHours: Number(inpFlCoolHr.value) || 168,
+                        minChangedEntries: Number(inpFlMinChg.value) || 8,
+                        minPressureScore: Number(inpFlMinP.value) || 30,
+                        maxRunsPerDay: Number(inpFlMaxDay.value) || 1,
+                        maxRunsPerMonth: Number(inpFlMaxMonth.value) || 4,
+                        monthlyBudgetSoftUsd: Number(inpFlBudget.value) || 10,
+                        maxTargetsPerRun: Number(inpFlMaxTgt.value) || 25,
+                        autoAdjudication: Boolean(chkFlAdj.checked),
+                        autoDistillation: Boolean(chkFlDist.checked),
+                        autoSynthesis: Boolean(chkFlSyn.checked),
+                        autoRelearnAudit: Boolean(chkFlAud.checked),
+                      },
+                    },
+                    expectedVersion: policyVer,
+                  });
+                  showToast('已保存强模型自动学习策略');
+                  if (g.ymRefreshAll) g.ymRefreshAll();
+                } catch (err) { showToast('保存失败：' + err.message); }
+              },
+            }, '保存强模型自动学习策略'),
+            el('button', {
+              type: 'button', className: 'ym-btn',
+              onClick: async () => {
+                try {
+                  const r = await callTool('ym_final_learning_pack', { action: 'radar' });
+                  const rd = (r && r._meta && r._meta.radar) || (r && r.radar) || null;
+                  showToast(rd ? ('L0 雷达：P=' + rd.pressureScore + ' · 变动 ' + rd.summary.deltaChangedCount + ' · 重复簇 ' + rd.summary.duplicateClustersCount + ' · 漂移 ' + rd.summary.belongsToDriftCount) : '雷达为空');
+                } catch (err) { showToast('雷达扫描失败：' + err.message); }
+              },
+            }, 'L0 雷达体检'),
+            el('button', {
+              type: 'button', className: 'ym-btn',
+              onClick: () => showConfirm('标定当前全库基线', '将当前已发布条目版本集合标定为 L2 增量起点（零 API 费用，避免首次冷启动连刷）。确认？', async () => {
+                try {
+                  const r = await callTool('ym_final_learning_pack', { action: 'seed_baseline', confirmed: true });
+                  const b = (r && r._meta && r._meta.baseline) || (r && r.baseline) || {};
+                  showToast('已标定基线：' + (b.entryCount || 0) + ' 条');
+                  if (g.ymRefreshAll) g.ymRefreshAll();
+                } catch (err) { showToast('标定失败：' + err.message); }
+              }),
+            }, '标定当前基线'),
+            el('button', {
+              type: 'button', className: 'ym-btn',
+              onClick: () => showConfirm('立即运行强模型学习', '确认按当前排期或默认领域精炼立即调用强模型执行一次最终学习？', async () => {
+                try {
+                  const res = await callTool('ym_final_learning_pack', { action: 'run_auto', force: true, confirmed: true });
+                  const out = (res && res._meta) || res || {};
+                  showToast(out.started ? ('已启动：' + (out.subtask || 'final_learning')) : ('未启动：' + (out.reason || out.status || '')));
+                  if (g.ymRefreshAll) g.ymRefreshAll();
+                } catch (err) { showToast('启动失败：' + err.message); }
+              }),
+            }, '立即运行强模型学习'),
           ]),
         ]),
         el('section', { className: 'ym-card' }, [
@@ -1582,7 +1792,7 @@
             type: 'button', className: 'ym-tab' + (STATE.usagePeriod === k ? ' is-active' : ''),
             onClick: () => { STATE.usagePeriod = k; STATE.usageSelectedDay = null; if (g.ymLoadUsage) g.ymLoadUsage(); }, textContent: lbl,
           }))),
-          el('span', { className: 'ym-mono ym-muted', textContent: 'v' + ((STATE.snapshot && STATE.snapshot.system && STATE.snapshot.system.version) || '0.14.1') + ' · dashboard-v5' }),
+          el('span', { className: 'ym-mono ym-muted', textContent: 'v' + ((STATE.snapshot && STATE.snapshot.system && STATE.snapshot.system.version) || '1.0.0-beta.2') + ' · dashboard-v5' }),
         ]),
         el('div', { className: 'ym-grid-3' }, [
           el('div', { className: 'ym-grid-2' }, [
@@ -1660,12 +1870,87 @@
         ]) : null,
         el('section', { className: 'ym-card' }, [
           el('h3', { className: 'ym-h3', textContent: '运行环境与双模式 MCP 重启' }),
-          el('div', { className: 'ym-mono ym-muted', textContent: 'PID ' + (rt.pid || '—') + ' · Worker Gen ' + (rt.workerGeneration || '—') + ' · SQLite 25+15' }),
+          el('div', { className: 'ym-mono ym-muted', textContent: 'PID ' + (rt.pid || '—') + ' · Worker Gen ' + (rt.workerGeneration || '—') + ' · SQLite 28+15' }),
           el('div', { className: 'ym-row' }, [
             el('button', { type: 'button', className: 'ym-btn ym-btn-primary', onClick: () => g.ymRestartMcp && g.ymRestartMcp('worker') }, '热重载后台引擎'),
             el('button', { type: 'button', className: 'ym-btn ym-btn-danger', onClick: () => showConfirm('彻底退出 MCP 进程', '确认退出当前 MCP 进程以便宿主拉起最新版本？', () => g.ymRestartMcp && g.ymRestartMcp('process')) }, '彻底退出 MCP 进程'),
           ]),
         ]),
+        (() => {
+          const upd = STATE.updateInfo || (STATE.snapshot && STATE.snapshot.system && STATE.snapshot.system.update) || {};
+          const draft = STATE.updateConfigDraft || (STATE.updateConfigDraft = {
+            enabled: upd.enabled !== false,
+            autoUpdate: upd.autoUpdate !== false,
+            channel: upd.channel || 'auto',
+          });
+          const chkEn = el('input', { type: 'checkbox', checked: Boolean(draft.enabled), onChange: (e) => { draft.enabled = Boolean(e.target.checked); } });
+          const chkAuto = el('input', { type: 'checkbox', checked: Boolean(draft.autoUpdate), onChange: (e) => { draft.autoUpdate = Boolean(e.target.checked); } });
+          const selCh = el('select', { className: 'ym-sel', value: draft.channel, onChange: (e) => { draft.channel = e.target.value; } }, [
+            el('option', { value: 'auto', textContent: 'auto（随当前通道）' }),
+            el('option', { value: 'stable', textContent: 'stable（仅正式版）' }),
+            el('option', { value: 'beta', textContent: 'beta（含预发布）' }),
+          ]);
+          const modeLabel = upd.installMode === 'git_private_dev'
+            ? '私有开发仓（禁自动覆盖）'
+            : upd.installMode === 'git_public'
+              ? (upd.canAutoUpdate ? '公开仓（可自动更新）' : ('公开仓（' + (upd.autoUpdateSkipReason || '有本地改动') + '）'))
+              : '独立安装包（可自动更新）';
+          return el('section', { className: 'ym-card' }, [
+            el('div', { className: 'ym-between' }, [
+              el('div', { className: 'ym-row' }, [
+                el('h3', { className: 'ym-h3', textContent: '插件版本检测与自动更新' }),
+                badge('当前 v' + (upd.currentVersion || '1.0.0-beta.2'), 'info'),
+                upd.hasUpdate ? badge('新版 v' + upd.latestVersion, 'warn') : (upd.latestVersion ? badge('已是最新', 'ok') : null),
+              ]),
+              badge(modeLabel, upd.canAutoUpdate ? 'ok' : ''),
+            ]),
+            el('div', { className: 'ym-muted ym-mono', style: 'font-size:11px', textContent: '仓库：' + (upd.repo || 'YM-XH/carbon-memory') + ' · 上次检查：' + fmtTime(upd.checkedAt) + (upd.lastUpdate && upd.lastUpdate.at ? (' · 上次更新：' + fmtTime(upd.lastUpdate.at) + (upd.lastUpdate.ok ? (' → v' + upd.lastUpdate.toVersion) : '（失败已回滚）')) : '') }),
+            upd.error ? el('div', { className: 'ym-muted', style: 'font-size:11px;color:var(--ym-error)', textContent: '最近检查异常：' + upd.error }) : null,
+            el('div', { className: 'ym-row', style: 'flex-wrap:wrap;gap:12px;font-size:11.5px' }, [
+              el('label', { className: 'ym-row', style: 'gap:4px;cursor:pointer' }, [chkEn, el('span', { textContent: '启用新版本检测（每 24 小时）' })]),
+              el('label', { className: 'ym-row', style: 'gap:4px;cursor:pointer' }, [chkAuto, el('span', { textContent: '发现新版自动无损更新' })]),
+              el('label', { className: 'ym-row', style: 'gap:4px' }, [el('span', { textContent: '通道' }), selCh]),
+            ]),
+            el('div', { className: 'ym-row' }, [
+              el('button', {
+                type: 'button', className: 'ym-btn ym-btn-sm',
+                disabled: Boolean(STATE.updateChecking),
+                onClick: () => g.ymCheckPluginUpdate && g.ymCheckPluginUpdate(true),
+              }, STATE.updateChecking ? '检查中…' : '立即检查更新'),
+              el('button', {
+                type: 'button', className: 'ym-btn ym-btn-sm ym-btn-primary',
+                onClick: async () => {
+                  try {
+                    const res = await callTool('ym_plugin_update', {
+                      action: 'config',
+                      enabled: Boolean(chkEn.checked),
+                      autoUpdate: Boolean(chkAuto.checked),
+                      channel: selCh.value,
+                    });
+                    const nextUpd = (res && res._meta && res._meta.update) || (res && res.update) || null;
+                    if (nextUpd) STATE.updateInfo = nextUpd;
+                    STATE.updateConfigDraft = null;
+                    showToast('已保存插件更新策略');
+                    triggerRender();
+                  } catch (err) { showToast('保存失败：' + err.message); }
+                },
+              }, '保存更新策略'),
+              el('button', {
+                type: 'button', className: 'ym-btn ym-btn-sm ym-btn-primary',
+                disabled: Boolean(STATE.updateApplying || !upd.hasUpdate || !upd.canAutoUpdate),
+                onClick: () => showConfirm(
+                  '立即自动更新至 v' + (upd.latestVersion || ''),
+                  '仅覆盖白名单代码文件，绝不触碰 memory/、corpus/、config/ 与 .ym-runtime/；失败自动回滚。确认更新并热重载？',
+                  () => g.ymApplyPluginUpdate && g.ymApplyPluginUpdate(),
+                ),
+              }, STATE.updateApplying ? '更新中…' : '立即自动更新'),
+              upd.releaseUrl ? el('button', {
+                type: 'button', className: 'ym-btn ym-btn-sm',
+                onClick: () => g.YM.openHostLink && g.YM.openHostLink(upd.releaseUrl),
+              }, 'Release 页面 ↗') : null,
+            ]),
+          ]);
+        })(),
       ]);
     } else {
       body = el('section', { className: 'ym-card' }, [

@@ -12,6 +12,7 @@ import { loadPolicy } from '../core/policy.mjs';
 import { readLastCollectionState } from '../corpus/source-resolver.mjs';
 import { evaluateDreamingSchedule, readLastDreamCheck, writeLastDreamCheck } from '../learning/dreaming.mjs';
 import { getIdleMillisecondsAsync } from '../platform/win-powershell.mjs';
+import { maybeBackgroundAutoUpdate } from '../platform/updater.mjs';
 import { runAutoCollection } from './dashboard/corpus-actions.mjs';
 import { launchDreamingCycle } from './dashboard/learning-actions.mjs';
 import { getDashCtx } from './dashboard/shared.mjs';
@@ -226,16 +227,39 @@ export function runControlWorker({ root, host, runtimeDir, entryPath } = workerD
     }
   };
 
+  let bgUpdating = false;
+  const maybeCheckUpdates = () => {
+    if (bgUpdating || process.env.YM_MEMORY_DISABLE_UPDATE_CHECK === '1') return;
+    try {
+      const ctx = getDashCtx(root);
+      const hasRunningTask = [...(ctx?.learningTasks?.values?.() ?? [])].some((t) => t && t.status === 'running');
+      const isBusy = Boolean(syncingNow || bgCollecting || bgDreaming || hasRunningTask || (ctx?.activeDrain && !ctx.activeDrain.done));
+      if (isBusy) return;
+      const policy = loadPolicy(root, { host, runtimeDir });
+      if (policy.updates?.enabled === false) return;
+      bgUpdating = true;
+      maybeBackgroundAutoUpdate({ root, policy, runtimeDir, host, isBusy: false })
+        .catch(() => {})
+        .finally(() => { bgUpdating = false; });
+    } catch {
+      bgUpdating = false;
+    }
+  };
+
   const initialCollectTimer = setTimeout(maybeCollectLocal, 30_000);
   initialCollectTimer.unref?.();
 
   const initialDreamTimer = setTimeout(maybeRunDreaming, 45_000);
   initialDreamTimer.unref?.();
 
+  const initialUpdateTimer = setTimeout(maybeCheckUpdates, 20_000);
+  initialUpdateTimer.unref?.();
+
   const patrolTimer = setInterval(() => {
     ensureSynced();
     maybeCollectLocal();
     maybeRunDreaming();
+    maybeCheckUpdates();
   }, 60_000);
   patrolTimer.unref?.();
 
@@ -246,6 +270,7 @@ export function runControlWorker({ root, host, runtimeDir, entryPath } = workerD
       if (action === 'shutdown') {
         clearTimeout(initialCollectTimer);
         clearTimeout(initialDreamTimer);
+        clearTimeout(initialUpdateTimer);
         clearInterval(patrolTimer);
         if (debounceTimer) clearTimeout(debounceTimer);
         for (const w of watchers) try { w.close(); } catch {}
@@ -309,8 +334,8 @@ export function runControlWorker({ root, host, runtimeDir, entryPath } = workerD
         const ctx = getDashCtx(root);
         const hasRunningTask = [...(ctx?.learningTasks?.values?.() ?? [])].some((t) => t && t.status === 'running');
         const hasActiveDrain = Boolean(ctx?.activeDrain && !ctx.activeDrain.done);
-        const busy = Boolean(syncingNow || bgCollecting || bgDreaming || hasRunningTask || hasActiveDrain);
-        result = { busy, syncingNow, bgCollecting, bgDreaming, hasRunningTask, hasActiveDrain };
+        const busy = Boolean(syncingNow || bgCollecting || bgDreaming || bgUpdating || hasRunningTask || hasActiveDrain);
+        result = { busy, syncingNow, bgCollecting, bgDreaming, bgUpdating, hasRunningTask, hasActiveDrain };
       } else if (action === 'materialize') {
         result = materializeIndex(root, stateConn.db, indexConn.db, { includeCorpus: Boolean(args?.includeCorpus), host, runtimeDir });
       } else {

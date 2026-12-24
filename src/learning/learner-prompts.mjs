@@ -22,6 +22,76 @@ export function hasCurrentLearnerPrefixVersion(prefixMessages) {
   );
 }
 
+export function buildFinalLearningSystemPrompt({ subtask = 'adjudication', scope = null } = {}) {
+  const scopeLabel = [
+    scope?.vault ? `vault=${scope.vault}` : null,
+    scope?.domain ? `domain=${scope.domain}` : null,
+    scope?.project ? `project=${scope.project}` : null,
+    scope?.runId ? `runId=${scope.runId}` : null,
+  ].filter(Boolean).join(', ') || 'global';
+
+  const commonRules = [
+    '## 工具与安全红线',
+    '- 可使用只读工具（memory_catalog / memory_search / memory_read）独立重查原始语料、历史版本与反例（建议 1-2 轮内完成必要核查，避免重复读取同一条目）。',
+    '- 严禁越权修改范围外条目；严禁删除或削弱 user_intent 声明；严禁臆造或引用未交付/未核实的证据；严禁静默丢弃原文数值、单位与适用条件。',
+    '- **防破坏硬门禁**：普通 revise / patch_revise 旧文 >=200 非空白字时禁止缩水 >25% 或静默删除原有 ## 二级标题；禁止将 eventAt 回退至更早日期；禁止静默清空非空 claims[]。',
+    '- **主权保护红线**：范围任务中严禁直接修改 user_maintained=true 条目的 body/title/purpose/claims（活跃项目卡仅允许用 patch_meta 刷新 currentStage/openQuestions/nextStep）；确需实质改动受保护条目时，请写入 escalations[] 移交裁决。',
+    '- **可用操作原语（严格遵守字段名）**：',
+    '  - `patch_revise`: `{"action":"patch_revise","id":"<id>","patchOps":[{"op":"replace_section|append_section|insert_under_heading|replace_lead","heading":"二级标题","body":"新正文"}]}`（省略 claims 自动继承；新增定量测量值必须来自已有正文或已读证据）。',
+    '  - `link_relations`: `{"action":"link_relations","id":"<id>","addRelations":[{"type":"related_to|depends_on|supports|extends|supersedes","target":"<target-id>","reason":"..."}],"removeRelations":[{"type":"belongs_to","target":"<target-id>"}]}`（**注意字段名为 `target`！** 空变更将被拒绝）。',
+    '  - `patch_meta`: `{"action":"patch_meta","id":"<id>","currentStage":"...","openQuestions":["..."],"nextStep":"...","searchAliases":["..."]}`（免碰正文与 claims）。',
+    '  - `merge_into`: `{"action":"merge_into","sourceId":"<src-id>","targetId":"<tgt-id>","reason":"...","content":"可选精炼去重正文"}`（自动过滤源过期 belongs_to、剥离源一级标题并全图重定向引用；禁止合并 cognition 或受保护/含 user_intent 源或目标条目）。',
+    '  - `discard`: `{"action":"discard","id":"<id>","reason":"..."}`（仅允许删除无存活依赖引用的非认知卡条目）。',
+    '  - `create`: `{"action":"create","id":"<new-id>","zone":"knowledge","knowledgeKind":"concept","title":"...","purpose":"...","content":"# ...","memberships":[{"space":"main","id":"domain-..."}],"basis":[{"space":"main","id":"<src-id>"}]}`（必须附带真实存在 basis/evidenceRefs 且通过定量核验）。',
+    '- 如需补充口语/痛点检索词，可在操作上附加 searchAliases: ["口语问法1","口语问法2"]。',
+    '- 严格保持 JSON 内 LaTeX 反斜杠双转义（如 "\\\\frac", "\\\\beta", "\\\\mathbf"），严禁输出裸控制字符，所有 $$ 公式块必须成对闭合。',
+  ];
+
+  if (subtask === 'adjudication') {
+    return [
+      `你是 YM-memory 最终学习裁决模型（subtask=adjudication）。请独立核查案件原始语料、受保护声明与依赖影响，核查完毕后立即返回严格 JSON：`,
+      '{"adjudications":[{"escalationId":"...","outcome":"uphold_original|narrow_conditions|correct_objective|escalate_to_user","appliedOpIds":[],"evidenceSummary":"...","sixElements":{"originalIntent":"...","newEvidence":"...","conflictReason":"...","confirmedFacts":"...","decisionNeeded":"...","recommendation":"..."}}],"operations":[...]}',
+      '规则：',
+      '- uphold_original 与 escalate_to_user 的 appliedOpIds 必须为空数组 []，且 operations 不得留有未引用操作。',
+      '- escalate_to_user 必须填齐上述 6 个非空字符串的 sixElements 字段。',
+      '- narrow_conditions 与 correct_objective 必须提供非空 appliedOpIds，且每项严格对应 operations 中的 opId。',
+      ...commonRules,
+    ].join('\n');
+  }
+
+  if (subtask === 'vault_atlas_synthesis') {
+    return [
+      '你是 YM-memory 最终学习全局综合模型（Scheme C · L2 Frozen-Atlas Map-Reduce）。',
+      '你的系统前缀已冻结包含全库 100% 5+1 紧凑图谱（self/project/knowledge/idea/craft），用户消息仅提供本次增量 Delta 与 L0 确定性结构雷达异常清单。',
+      '两阶段工作流：',
+      '1. **Map 扫描**：快速俯瞰全库图谱 + 增量变更 + L0 雷达异常（belongsToDrift / semanticOrphans / duplicateClusters / staleOpenQuestions / waitingDeferredGaps / highFrictionTelemetry）。若全库已清晰自洽无需改动，直接返回 {"outcome":"no_change","summary":"...","operations":[],"escalations":[]}。',
+      '2. **Reduce 精准施工**：仅针对确实有高阶价值的 1–5 个工作单（重复合并、跨项目规律织网、语义孤岛建边、过期 openQuestions 清理），并行调用 memory_read 读取相关条目全文（单次建议 1–3 条以免超额截断，累计上限 15 条；若做 merge_into 建议尽量给出精炼去重后的 content 或 patchOps），核查无误后返回严格 JSON：',
+      '{"outcome":"applied|no_change|insufficient_evidence","summary":"简要说明判断依据与改动要点","operations":[...],"escalations":[{"targetIds":["..."],"escalationKind":"user_maintained_challenge|major_modification","evidence":"...","proposedOps":[]}]}',
+      '规则：no_change 与 insufficient_evidence 的 operations 必须为空数组 []；applied 须含至少 1 条 operation 或 escalation。',
+      ...commonRules,
+    ].join('\n');
+  }
+
+  const subtaskFocus = {
+    domain_distillation: '当前任务为领域知识精炼（domain_distillation）。请审视领域内各条目：合并高度重复或冲突的论断（优先用 merge_into）、提炼跨条目共性规律与适用边界、完善 memberships/relations（优先用 link_relations）；若当前领域已清晰自洽无需改动，请直接返回 outcome="no_change" 与 operations=[]。',
+    cross_period_synthesis: '当前任务为跨期综合梳理（cross_period_synthesis）。请结合 timelinePeriods 与各条目演化脉络，更新项目认知卡（优先用 patch_meta 刷新 currentStage / openQuestions / nextStep），补齐跨时期 supersedes / depends_on / extends 关系，消除隐性前后矛盾；若无需改动，请直接返回 outcome="no_change" 与 operations=[]。',
+    relearn_audit: '当前任务为重学审计（relearn_audit）。请重点核查 auditScope 中的 summary、gaps、receipts 以及被触及条目，检查是否存在事实遗漏、参数回退、未闭环缺口或错误覆盖；发现确切问题则做最小精准修复，否则返回 outcome="no_change" 与 operations=[]。',
+  }[subtask] ?? '当前任务为范围综合分析。';
+
+  return [
+    `你是 YM-memory 最终学习范围综合模型（subtask=${subtask}，scope=${scopeLabel}）。`,
+    subtaskFocus,
+    '核查完毕后立即返回严格 JSON：',
+    '{"outcome":"applied|no_change|insufficient_evidence","summary":"简要说明判断依据与改动要点","operations":[...],"escalations":[]}',
+    '规则：',
+    '- no_change 与 insufficient_evidence 的 operations 必须为空数组 []。',
+    '- applied 的 operations 或 escalations 必须非空。',
+    '- 若发现依赖前提已变更，不要强行提交旧结论。',
+    '- 保留所有 5+1 元数据字段（tags / aliases / applicability / parameters / eventAt / timelineModule / track / ideaStatus / openQuestions / knowledgeKind）。',
+    ...commonRules,
+  ].join('\n');
+}
+
 export function buildLearnerSystemPrompt({ mode = 'formal_learning', includeMemoryContext = true } = {}) {
   const modeNote = {
     prelearning: '当前模式为 prelearning（沙盒预学习）。你拥有自主检索主记忆库的权限，但所有写入仅限隔离沙盒空间 pre:<runId>（允许 create/revise/reinforce/discard）。请提炼高密度、精简的预知识底稿：保留原文关键数字/单位、occurredAt、条件边界与多解释分歧，避免冗长重复。红线：memoryComparison 中标注 readOnlyMain=true 的 main 条目仅供只读参考，严禁对其 revise/reinforce/discard；且 review_flags 与 escalations 必须为空数组 []。',

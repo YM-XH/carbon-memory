@@ -63,6 +63,13 @@
     "sensitivePatterns": [],
     "defaultCorpusPrivacy": "private"
   },
+  "updates": {
+    "enabled": true,
+    "autoUpdate": true,
+    "channel": "auto",
+    "repo": "YM-XH/carbon-memory",
+    "checkIntervalHours": 24
+  },
   "customTracks": [],
   "dreaming": {
     "enabled": true,
@@ -81,6 +88,27 @@
       "codex",
       "antigravity"
     ],
+    "finalLearning": {
+      "enabled": false,
+      "periodicMode": "vault_atlas",
+      "autoAdjudication": true,
+      "autoDistillation": true,
+      "autoSynthesis": true,
+      "autoRelearnAudit": true,
+      "scheduleMode": "daily",
+      "dailyAt": "03:30",
+      "intervalHours": 24,
+      "cooldownHours": 168,
+      "maxIntervalDays": 14,
+      "adjudicationCooldownMinutes": 15,
+      "minChangedEntries": 8,
+      "minPressureScore": 30,
+      "maxRunsPerDay": 1,
+      "maxRunsPerMonth": 4,
+      "monthlyBudgetSoftUsd": 10,
+      "maxTargetsPerRun": 25,
+      "maxReadEntriesPerRun": 15
+    },
     "trigger": {
       "thresholdEnabled": true,
       "scheduleEnabled": true,
@@ -184,6 +212,12 @@
         "reasoningEffort": "high",
         "maxOutputTokens": 32768,
         "batchSize": 4
+      },
+      "final_learning": {
+        "thinking": "enabled",
+        "reasoningEffort": "high",
+        "maxOutputTokens": 32768,
+        "batchSize": 1
       },
       "session_compaction": {
         "thinking": "enabled",

@@ -6,13 +6,15 @@ import { checkIndexIntegrity, compactRuntimeStorage, openIndexDb, openStateDb, p
 import { DEFAULT_MAX_RECOVERY_SNAPSHOTS } from '../storage/recovery.mjs';
 import { materializeIndex } from '../domain/materializer.mjs';
 import { WorkHandlers } from '../mcp/work-handlers.mjs';
-import { evaluateDreamingSchedule } from '../learning/dreaming.mjs';
-import { launchDreamingCycle } from '../mcp/dashboard/learning-actions.mjs';
+import { evaluateDreamingSchedule, evaluateFinalLearningSchedule, resolveStage2Backend } from '../learning/dreaming.mjs';
+import { scanVaultStructuralAnomalies, seedFinalLearningBaseline } from '../learning/final-radar.mjs';
+import { launchDreamingCycle, runAutomaticFinalLearningStage } from '../mcp/dashboard/learning-actions.mjs';
 import { runAutoCollection } from '../mcp/dashboard/corpus-actions.mjs';
 import { resolveAllCorpusSources } from '../corpus/source-resolver.mjs';
 import { listProviderProfiles, resolveStageModelConfig, STAGE_MODEL_DEFAULTS } from '../learning/providers.mjs';
 import { loadPolicy } from '../core/policy.mjs';
 import { manageInstallation } from '../platform/installer.mjs';
+import { applySelfUpdate, checkForUpdates, readCachedUpdateStatus } from '../platform/updater.mjs';
 import { getIdleMillisecondsAsync } from '../platform/win-powershell.mjs';
 import {
   readWorkspaceMounts,
@@ -159,12 +161,15 @@ export async function runCli(argv, { defaultRoot = process.cwd() } = {}) {
       '  materialize                 Rebuild index.sqlite from Tier 1 authoritative files\n' +
       '  compact                     Clean historical bloat, checkpoint WAL, VACUUM & prune snapshots (--keep-snapshots N --vacuum --fresh-snapshot)\n' +
       '  install|update|uninstall    Manage Codex & Antigravity MCP + hooks (--client all|codex|antigravity)\n' +
+      '  self-update status|check|apply  Check GitHub releases/tags & safely auto-update code without touching data\n' +
+      '  check-update                Alias for `self-update check --force`\n' +
       '  migrate v1                  Non-destructive migration from v0.10.2 (freezes .ym-learning)\n' +
       '  migrate gc-legacy --confirm Clean up frozen .ym-learning.frozen-pre-v1 after verification\n' +
       '  mount [list|set|remove]     Manage Tier-2 host-local workspace->project mounts\n' +
       '  collect [--source <p>]      Auto-detect & ingest Codex / Antigravity transcripts (zero path input)\n' +
       '  profile                     Inspect configured provider profiles & per-stage reasoning/output matrix\n' +
-      '  dream check|run             Evaluate or run automated Dreaming (with auto-collection)\n',
+      '  dream check|run             Evaluate or run automated Dreaming (with auto-collection)\n' +
+      '  final check|radar|seed-baseline|run  L0 radar, baseline seeding, schedule check or run strong-model final learning\n',
     );
     return 0;
   }
@@ -179,6 +184,42 @@ export async function runCli(argv, { defaultRoot = process.cwd() } = {}) {
     });
     outJson(res);
     return 0;
+  }
+
+  if (cmd === 'check-update' || cmd === 'self-update') {
+    const policy = loadPolicy(root, { runtimeDir });
+    const sub = cmd === 'check-update' ? 'check' : (pos[1] || 'status');
+    const channel = flags.channel || null;
+    if (sub === 'status') {
+      outJson(readCachedUpdateStatus(root, { policy, runtimeDir }));
+      return 0;
+    }
+    if (sub === 'check') {
+      const res = await checkForUpdates({
+        root,
+        policy,
+        runtimeDir,
+        force: cmd === 'check-update' ? true : Boolean(flags.force),
+        channel,
+      });
+      outJson(res);
+      return res.ok ? 0 : 1;
+    }
+    if (sub === 'apply') {
+      const res = await applySelfUpdate({
+        root,
+        policy,
+        runtimeDir,
+        channel,
+        targetVersion: flags.version || null,
+        force: Boolean(flags.force),
+        dryRun: Boolean(flags['dry-run']),
+        skipInstallSync: Boolean(flags['skip-install-sync']),
+      });
+      outJson(res);
+      return res.ok ? 0 : 1;
+    }
+    throw new Error(`Unknown self-update subcommand: ${sub} (use 'status', 'check', or 'apply')`);
   }
 
   if (cmd === 'profile') {
@@ -230,6 +271,7 @@ export async function runCli(argv, { defaultRoot = process.cwd() } = {}) {
     (cmd === 'mount' && (pos[1] || 'list') === 'list') ||
     (cmd === 'collect' && (flags.status || pos[1] === 'status')) ||
     (cmd === 'dream' && (pos[1] || 'check') === 'check') ||
+    (cmd === 'final' && ['check', 'radar'].includes(pos[1] || 'check')) ||
     (cmd === 'relearn' && ['preview', 'summary'].includes(pos[1] || 'preview'))
   );
   const layoutForDb = resolveLayout(root, { runtimeDir });
@@ -506,6 +548,73 @@ export async function runCli(argv, { defaultRoot = process.cwd() } = {}) {
         return 0;
       }
       throw new Error(`Unknown dream subcommand: ${sub} (use 'check' or 'run')`);
+    }
+
+    if (cmd === 'final') {
+      const sub = pos[1] || 'check';
+      const policy = loadPolicy(root, { runtimeDir });
+      if (sub === 'radar') {
+        const res = scanVaultStructuralAnomalies(stateConn.db, indexConn.db);
+        outJson(res);
+        return 0;
+      }
+      if (sub === 'seed-baseline') {
+        const res = seedFinalLearningBaseline({ stateDb: stateConn.db, indexDb: indexConn.db });
+        outJson(res);
+        return res.ok ? 0 : 1;
+      }
+      if (sub === 'check') {
+        const res = evaluateFinalLearningSchedule({
+          root,
+          stateDb: stateConn.db,
+          indexDb: indexConn.db,
+          policy,
+          forceRun: Boolean(flags.force),
+          runtimeDir,
+        });
+        outJson(res);
+        return 0;
+      }
+      if (sub === 'run') {
+        const s2 = resolveStage2Backend(policy, { explicitProfileId: flags.profile || null });
+        if (!s2.autoDispatch || !s2.profileId) {
+          outJson({ ok: false, status: 'unavailable', reason: s2.reason || 'final_learning_unavailable', stage2Backend: s2.backend });
+          return 1;
+        }
+        const flProfile = loadProviderProfile(root, s2.profileId, { runtimeDir });
+        if (!flProfile) {
+          outJson({ ok: false, status: 'unavailable', reason: 'profile_missing', profile: s2.profileId, stage2Backend: s2.backend });
+          return 1;
+        }
+        const sched = evaluateFinalLearningSchedule({
+          root,
+          stateDb: stateConn.db,
+          indexDb: indexConn.db,
+          policy,
+          forceRun: Boolean(flags.force),
+          runtimeDir,
+        });
+        const effSubtask = flags.subtask || sched.dueStage?.subtask || (policy.dreaming?.finalLearning?.periodicMode === 'scope_rotation' ? 'domain_distillation' : 'vault_atlas_synthesis');
+        const res = await runAutomaticFinalLearningStage({
+          root,
+          stateDb: stateConn.db,
+          indexDb: indexConn.db,
+          profile: flProfile,
+          subtask: effSubtask,
+          domain: flags.domain || (flags.subtask ? null : (sched.dueStage?.domain ?? null)),
+          project: flags.project || (flags.subtask ? null : (sched.dueStage?.project ?? null)),
+          runId: flags['run-id'] || (flags.subtask ? null : (sched.dueStage?.runId ?? null)),
+          maxTargets: Number(flags['max-targets']) || policy.dreaming?.finalLearning?.maxTargetsPerRun || 25,
+          force: Boolean(flags.force),
+          stageOverride: s2.stageOverride ?? null,
+          origin: 'manual',
+          policy,
+          runtimeDir,
+        });
+        outJson(res);
+        return res.ok ? 0 : 1;
+      }
+      throw new Error(`Unknown final subcommand: ${sub} (use 'check', 'radar', 'seed-baseline', or 'run')`);
     }
 
     throw new Error(`Unknown CLI command: '${cmd}'. Run 'ym help' for usage.`);

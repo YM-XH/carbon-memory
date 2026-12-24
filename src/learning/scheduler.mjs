@@ -23,6 +23,8 @@ export const LEARNING_MODES = Object.freeze([
   ...STAGE2_LEARNING_MODES,
 ]);
 
+const SCHEDULER_ALLOWED_MODES = new Set([...LEARNING_MODES, 'final_learning']);
+
 export function computeFailFingerprint(contentHash, errorCode, detail = '') {
   return sha256Canonical([String(contentHash ?? ''), String(errorCode ?? ''), String(detail ?? '').slice(0, 240)]);
 }
@@ -174,8 +176,8 @@ export class LearningScheduler {
     initialStatus = 'running',
     now = Date.now(),
   }) {
-    if (!LEARNING_MODES.includes(mode)) {
-      throw new Error(`Unsupported learning mode '${mode}'. Must be one of: ${LEARNING_MODES.join(', ')}`);
+    if (!SCHEDULER_ALLOWED_MODES.has(mode)) {
+      throw new Error(`Unsupported learning mode '${mode}'. Must be one of: ${[...SCHEDULER_ALLOWED_MODES].join(', ')}`);
     }
     const taskId = explicitTaskId || `task-${now}-${crypto.randomBytes(4).toString('hex')}`;
     const effStatus = initialStatus === 'queued' ? 'queued' : 'running';

@@ -178,6 +178,7 @@ export class ModelGateway {
     profile,
     messages,
     tools = null,
+    toolChoice = null,
     maxOutputTokens = null,
     thinking = null,
     reasoningEffort = null,
@@ -303,7 +304,7 @@ export class ModelGateway {
       }
       // Idempotency-key supported provider: replay SAME attempt with SAME idempotency_key
       return this._dispatchAttempt({
-        opId, attempt: latestAttempt, profile, messages, tools, stageConfig, responseFormat, dataAccessMaterials, policy, recipient, accessHash, onCommitLocal, now,
+        opId, attempt: latestAttempt, profile, messages, tools, toolChoice, stageConfig, responseFormat, dataAccessMaterials, policy, recipient, accessHash, onCommitLocal, now,
       });
     }
 
@@ -352,11 +353,11 @@ export class ModelGateway {
     }
 
     return this._dispatchAttempt({
-      opId, attempt: attemptToRun, profile, messages, tools, stageConfig, responseFormat, dataAccessMaterials, policy, recipient, accessHash, onCommitLocal, now,
+      opId, attempt: attemptToRun, profile, messages, tools, toolChoice, stageConfig, responseFormat, dataAccessMaterials, policy, recipient, accessHash, onCommitLocal, now,
     });
   }
 
-  async _dispatchAttempt({ opId, attempt, profile, messages, tools, stageConfig, responseFormat = null, dataAccessMaterials = null, policy = null, recipient = 'external_profile', accessHash = null, onCommitLocal, now }) {
+  async _dispatchAttempt({ opId, attempt, profile, messages, tools, toolChoice = null, stageConfig, responseFormat = null, dataAccessMaterials = null, policy = null, recipient = 'external_profile', accessHash = null, onCommitLocal, now }) {
     // Re-verify data access immediately before reading credentials & sending outbound request
     enforceOutboundDataAccess({
       root: this.root,
@@ -391,6 +392,7 @@ export class ModelGateway {
         apiKey,
         messages,
         tools,
+        toolChoice,
         maxOutputTokens: stageConfig.maxOutputTokens,
         thinking: stageConfig.thinking,
         reasoningEffort: stageConfig.reasoningEffort,

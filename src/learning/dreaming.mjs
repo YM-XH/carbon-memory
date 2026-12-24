@@ -1,5 +1,6 @@
 import { loadPolicy, resolveRoleModelConfig } from '../core/policy.mjs';
-import { checkDistillationInputChanged } from '../governance/evidence-lineage.mjs';
+import { checkDistillationInputChanged, DISTILLATION_SCHEMA_VERSION, entryMatchesFinalScope } from '../governance/evidence-lineage.mjs';
+import { computeVersionDelta, scanVaultStructuralAnomalies } from './final-radar.mjs';
 import { isTaskOrphanedRunning } from './scheduler.mjs';
 
 const DREAM_LAST_CHECK_KEY = 'dreaming:last_check';
@@ -96,11 +97,489 @@ function computeDailySlots(now, hour, minute) {
 
 export const VALID_STAGE2_BACKENDS = Object.freeze(['auto', 'deepseek_max', 'external_profile', 'work_model']);
 
-// Shared Stage-4 strong-model backend resolver (Pitfall A: preserve sovereignProfile when stage2Backend is unset/'auto')
+function normalizeStage2BackendName(raw) {
+  if (raw === 'work_model_pack') return 'work_model';
+  return VALID_STAGE2_BACKENDS.includes(raw) ? raw : 'auto';
+}
+
+export function resolveFinalLearningConfig(policy = {}) {
+  const dream = policy?.dreaming ?? {};
+  const raw = dream.finalLearning && typeof dream.finalLearning === 'object' ? dream.finalLearning : {};
+  const legacyEnabled = dream.autoDistillation === true;
+  const enabled = raw.enabled !== undefined ? Boolean(raw.enabled) : legacyEnabled;
+  const periodicMode = raw.periodicMode === 'scope_rotation' ? 'scope_rotation' : 'vault_atlas';
+  const scheduleMode = raw.scheduleMode === 'interval' ? 'interval' : 'daily';
+  const dailyStr = typeof raw.dailyAt === 'string' && /^\d{1,2}:\d{2}$/.test(raw.dailyAt.trim())
+    ? raw.dailyAt.trim()
+    : '03:30';
+  const [rawH, rawM] = dailyStr.split(':').map(Number);
+  const hour = Math.max(0, Math.min(23, Number.isFinite(rawH) ? rawH : 3));
+  const minute = Math.max(0, Math.min(59, Number.isFinite(rawM) ? rawM : 30));
+  const clampNum = (val, fallback, min, max) => {
+    const n = Number(val);
+    return Number.isFinite(n) ? Math.max(min, Math.min(max, Math.round(n))) : fallback;
+  };
+  const clampFloat = (val, fallback, min, max) => {
+    const n = Number(val);
+    return Number.isFinite(n) ? Math.max(min, Math.min(max, Number(n.toFixed(2)))) : fallback;
+  };
+  return {
+    enabled,
+    periodicMode,
+    autoAdjudication: raw.autoAdjudication !== false,
+    autoDistillation: raw.autoDistillation !== false,
+    autoSynthesis: raw.autoSynthesis !== false,
+    autoRelearnAudit: raw.autoRelearnAudit !== false,
+    scheduleMode,
+    dailyAt: `${pad2(hour)}:${pad2(minute)}`,
+    hour,
+    minute,
+    intervalHours: clampNum(raw.intervalHours, 24, 1, 720),
+    cooldownHours: clampNum(raw.cooldownHours, periodicMode === 'vault_atlas' ? 168 : 12, 0, 720),
+    maxIntervalDays: clampNum(raw.maxIntervalDays, 14, 1, 90),
+    adjudicationCooldownMinutes: clampNum(raw.adjudicationCooldownMinutes, 15, 0, 1440),
+    minChangedEntries: clampNum(raw.minChangedEntries, periodicMode === 'vault_atlas' ? 8 : 5, 1, 500),
+    minPressureScore: clampNum(raw.minPressureScore, 30, 1, 500),
+    maxRunsPerDay: clampNum(raw.maxRunsPerDay, periodicMode === 'vault_atlas' ? 1 : 2, 1, 50),
+    maxRunsPerMonth: clampNum(raw.maxRunsPerMonth, 4, 1, 120),
+    monthlyBudgetSoftUsd: clampFloat(raw.monthlyBudgetSoftUsd, 10, 0, 500),
+    maxTargetsPerRun: clampNum(raw.maxTargetsPerRun, 25, 5, 80),
+    maxReadEntriesPerRun: clampNum(raw.maxReadEntriesPerRun, 15, 3, 40),
+  };
+}
+
+const PERIODIC_FINAL_SUBTASKS_SQL = "('domain_distillation', 'cross_period_synthesis', 'vault_atlas_synthesis')";
+
+export function evaluateFinalLearningSchedule({
+  root = null,
+  stateDb,
+  indexDb = null,
+  policy = null,
+  now = Date.now(),
+  forceRun = false,
+  host = null,
+  runtimeDir = null,
+} = {}) {
+  const effPolicy = policy ?? (root ? loadPolicy(root, { host, runtimeDir }) : {});
+  const cfg = resolveFinalLearningConfig(effPolicy);
+  const stage2Res = resolveStage2Backend(effPolicy);
+  const sovereignProfile = stage2Res.autoDispatch ? stage2Res.profileId : null;
+  const available = Boolean(stage2Res.autoDispatch && sovereignProfile);
+
+  let pendingFinalCount = 0;
+  if (indexDb) {
+    try {
+      pendingFinalCount = Number(
+        indexDb.prepare("SELECT COUNT(*) AS c FROM review_cases WHERE status = 'pending_final'").get()?.c ?? 0,
+      );
+    } catch {}
+  }
+
+  // Use LOCAL midnight & local month start to match local dailyAt!
+  const localDayStartDate = new Date(now);
+  localDayStartDate.setHours(0, 0, 0, 0);
+  const dayStart = localDayStartDate.getTime();
+  const localMonthStartDate = new Date(now);
+  localMonthStartDate.setDate(1);
+  localMonthStartDate.setHours(0, 0, 0, 0);
+  const monthStart = localMonthStartDate.getTime();
+
+  let periodicRunsToday = 0;
+  let periodicRunsThisMonth = 0;
+  let monthlyFinalSpendUsd = 0;
+  let lastPeriodicAt = null;
+  let lastAdjFailedAt = null;
+  if (stateDb) {
+    try {
+      periodicRunsToday = Number(
+        stateDb.prepare(
+          `SELECT COUNT(*) AS c FROM learning_tasks WHERE mode = 'final_learning' AND origin = 'dream' AND subtask IN ${PERIODIC_FINAL_SUBTASKS_SQL} AND status != 'cancelled' AND created_at >= ?`,
+        ).get(dayStart)?.c ?? 0,
+      );
+      periodicRunsThisMonth = Number(
+        stateDb.prepare(
+          `SELECT COUNT(*) AS c FROM learning_tasks WHERE mode = 'final_learning' AND origin = 'dream' AND subtask IN ${PERIODIC_FINAL_SUBTASKS_SQL} AND status != 'cancelled' AND created_at >= ?`,
+        ).get(monthStart)?.c ?? 0,
+      );
+      const lp = stateDb.prepare(
+        `SELECT MAX(COALESCE(ended_at, created_at)) AS ts FROM learning_tasks WHERE mode = 'final_learning' AND subtask IN ${PERIODIC_FINAL_SUBTASKS_SQL} AND status != 'cancelled'`,
+      ).get()?.ts;
+      lastPeriodicAt = lp != null ? Number(lp) : null;
+      const laf = stateDb.prepare(
+        "SELECT MAX(COALESCE(ended_at, created_at)) AS ts FROM learning_tasks WHERE mode = 'final_learning' AND subtask = 'adjudication' AND status = 'failed'",
+      ).get()?.ts;
+      lastAdjFailedAt = laf != null ? Number(laf) : null;
+      const spendRow = stateDb.prepare(`
+        SELECT COALESCE(SUM(CASE WHEN ua.settled_micros IS NOT NULL THEN ua.settled_micros ELSE COALESCE(ua.reserved_micros, 0) END), 0) AS total_micros
+        FROM usage_attempts ua
+        JOIN usage_operations uo ON uo.operation_id = ua.operation_id
+        WHERE uo.stage = 'final_learning'
+          AND ua.lifecycle_state NOT IN ('created_not_sent', 'provider_confirmed_unexecuted')
+          AND ua.created_at >= ?
+      `).get(monthStart);
+      monthlyFinalSpendUsd = Number((Number(spendRow?.total_micros ?? 0) / 1_000_000).toFixed(4));
+    } catch {}
+  }
+
+  // Always compute fast L0 radar summary (<50ms, $0)
+  let radar;
+  try {
+    radar = scanVaultStructuralAnomalies(stateDb, indexDb, { now });
+  } catch {
+    radar = scanVaultStructuralAnomalies(stateDb, null, { now });
+  }
+
+  let dueStage = null;
+  let adjudicationDue = false;
+  let adjudicationCooldownUntil = null;
+
+  // Priority 1 (L1 Event Fast-Track): Pending final adjudications (NEVER blocked by L2 monthly budget cap!)
+  if (available && cfg.autoAdjudication && pendingFinalCount > 0) {
+    const adjCoolMs = cfg.adjudicationCooldownMinutes * 60_000;
+    if (!forceRun && lastAdjFailedAt != null && adjCoolMs > 0 && now < lastAdjFailedAt + adjCoolMs) {
+      adjudicationCooldownUntil = lastAdjFailedAt + adjCoolMs;
+    } else {
+      adjudicationDue = true;
+      dueStage = {
+        mode: 'final_learning',
+        subtask: 'adjudication',
+        count: pendingFinalCount,
+        profile: sovereignProfile,
+        maxTargets: cfg.maxTargetsPerRun,
+        stage2Backend: stage2Res.backend,
+        ...(stage2Res.stageOverride ? { stageOverride: stage2Res.stageOverride } : {}),
+      };
+    }
+  }
+
+  // Priority 2 (L1 Event Fast-Track): Unaudited completed relearn runs
+  let relearnAuditDue = false;
+  let unauditedRelearnRunId = null;
+  if (available && cfg.enabled && cfg.autoRelearnAudit && stateDb) {
+    try {
+      const relearnRuns = stateDb.prepare(
+        "SELECT DISTINCT run_id FROM learning_tasks WHERE purpose = 'relearn' AND run_id IS NOT NULL ORDER BY created_at DESC LIMIT 20",
+      ).all();
+      const adjCoolMs = cfg.adjudicationCooldownMinutes * 60_000;
+      for (const rr of relearnRuns) {
+        const rid = rr.run_id;
+        if (!rid) continue;
+        const activeCount = Number(
+          stateDb.prepare("SELECT COUNT(*) AS c FROM learning_tasks WHERE run_id = ? AND purpose = 'relearn' AND status IN ('queued', 'running')").get(rid)?.c ?? 0,
+        );
+        if (activeCount > 0) continue;
+        const doneCount = Number(
+          stateDb.prepare("SELECT COUNT(*) AS c FROM learning_tasks WHERE run_id = ? AND mode = 'formal_learning' AND status IN ('completed', 'partial')").get(rid)?.c ?? 0,
+        );
+        if (doneCount === 0) continue;
+        const audited = stateDb.prepare('SELECT 1 FROM runtime_kv WHERE key = ? LIMIT 1').get(`relearn_audited:${rid}`);
+        if (audited) continue;
+        if (!forceRun && adjCoolMs > 0) {
+          const lastFail = stateDb.prepare(
+            "SELECT MAX(COALESCE(ended_at, created_at)) AS ts FROM learning_tasks WHERE mode = 'final_learning' AND subtask = 'relearn_audit' AND run_id = ? AND status = 'failed'",
+          ).get(rid)?.ts;
+          if (lastFail != null && now < Number(lastFail) + adjCoolMs) continue;
+        }
+        unauditedRelearnRunId = rid;
+        relearnAuditDue = true;
+        if (!dueStage) {
+          dueStage = {
+            mode: 'final_learning',
+            subtask: 'relearn_audit',
+            runId: rid,
+            scopeKey: rid,
+            count: 1,
+            profile: sovereignProfile,
+            maxTargets: cfg.maxTargetsPerRun,
+            stage2Backend: stage2Res.backend,
+            ...(stage2Res.stageOverride ? { stageOverride: stage2Res.stageOverride } : {}),
+          };
+        }
+        break;
+      }
+    } catch {}
+  }
+
+  // Priority 3 (L2 Periodic): Monthly budget & run cap guards
+  const dailyCapReached = !forceRun && periodicRunsToday >= cfg.maxRunsPerDay;
+  const monthlyCapReached = !forceRun && periodicRunsThisMonth >= cfg.maxRunsPerMonth;
+  const monthlyBudgetExceeded = !forceRun && cfg.monthlyBudgetSoftUsd > 0 && monthlyFinalSpendUsd >= cfg.monthlyBudgetSoftUsd;
+  const cooldownUntil = lastPeriodicAt != null && cfg.cooldownHours > 0
+    ? lastPeriodicAt + cfg.cooldownHours * 3_600_000
+    : null;
+  const inCooldown = !forceRun && cooldownUntil != null && now < cooldownUntil;
+
+  let nextScheduledAt = null;
+  let windowDue = false;
+  let candidates = [];
+  let topCandidate = null;
+  let periodicDue = false;
+
+  if (cfg.periodicMode === 'vault_atlas') {
+    const anchorAt = lastPeriodicAt ?? radar.baselineSavedAt ?? null;
+    const daysSinceLast = anchorAt != null ? (now - anchorAt) / 86_400_000 : 0;
+    const pressureTriggered = radar.pressureScore >= cfg.minPressureScore && radar.delta.changedCount >= cfg.minChangedEntries;
+    const maxIntervalTriggered = anchorAt != null && daysSinceLast >= cfg.maxIntervalDays && radar.delta.changedCount >= Math.min(3, cfg.minChangedEntries);
+    const hasWork = Boolean(forceRun || (radar.delta.hasBaseline ? (pressureTriggered || maxIntervalTriggered) : (radar.delta.changedCount >= cfg.minChangedEntries)));
+
+    if (cfg.scheduleMode === 'interval') {
+      const intervalMs = cfg.intervalHours * 3_600_000;
+      nextScheduledAt = anchorAt != null ? anchorAt + intervalMs : null;
+      windowDue = anchorAt == null ? hasWork : (now >= nextScheduledAt);
+    } else {
+      const { latestSlot, nextSlot } = computeDailySlots(now, cfg.hour, cfg.minute);
+      if (lastPeriodicAt != null) {
+        if (lastPeriodicAt < latestSlot) {
+          windowDue = true;
+        } else if (cfg.maxRunsPerDay > 1 && periodicRunsToday < cfg.maxRunsPerDay && cfg.cooldownHours > 0 && now >= lastPeriodicAt + cfg.cooldownHours * 3_600_000) {
+          windowDue = true;
+        } else {
+          windowDue = false;
+        }
+      } else {
+        windowDue = hasWork && now >= latestSlot && (now - latestSlot <= 30 * 60_000 || radar.baselineSavedAt == null || radar.baselineSavedAt <= latestSlot);
+      }
+      nextScheduledAt = windowDue ? latestSlot : nextSlot;
+    }
+
+    if (available && cfg.enabled && hasWork) {
+      candidates = [{
+        subtask: 'vault_atlas_synthesis',
+        domain: null,
+        project: null,
+        scopeKey: 'vault:atlas',
+        changedCount: radar.delta.changedCount,
+        pressureScore: radar.pressureScore,
+        lastSavedAt: anchorAt ?? 0,
+        earliestChangedAt: radar.baselineSavedAt ?? null,
+      }];
+      topCandidate = candidates[0];
+    }
+
+    periodicDue = Boolean(
+      available &&
+      cfg.enabled &&
+      topCandidate &&
+      (forceRun || (!dailyCapReached && !monthlyCapReached && !monthlyBudgetExceeded && !inCooldown && windowDue)),
+    );
+    if (periodicDue && !dueStage) {
+      dueStage = {
+        mode: 'final_learning',
+        subtask: 'vault_atlas_synthesis',
+        scopeKey: 'vault:atlas',
+        count: radar.delta.changedCount,
+        pressureScore: radar.pressureScore,
+        maxTargets: cfg.maxReadEntriesPerRun,
+        profile: sovereignProfile,
+        stage2Backend: stage2Res.backend,
+        ...(stage2Res.stageOverride ? { stageOverride: stage2Res.stageOverride } : {}),
+      };
+    }
+  } else {
+    // Fixed legacy scope_rotation mode (excludes parked/archived/done projects, unified scope matching, version-map delta, DISTILLATION_SCHEMA_VERSION)
+    if (available && cfg.enabled && indexDb && stateDb && (cfg.autoDistillation || cfg.autoSynthesis)) {
+      let activePubEntries = [];
+      try {
+        activePubEntries = indexDb.prepare(`
+          SELECT id, version, form, cognition_kind, zone, knowledge_kind, project_status, memberships_json, tags_json, updated_at
+          FROM entries
+          WHERE space = 'main' AND lifecycle = 'active' AND publication = 'published'
+        `).all();
+      } catch {}
+
+      const evaluateCandidate = ({ subtask, domain = null, project = null, scopeKey }) => {
+        try {
+          const fp = checkDistillationInputChanged(stateDb, indexDb, {
+            scope: scopeKey,
+            subtask,
+            policyEpoch: DISTILLATION_SCHEMA_VERSION,
+          });
+          if (!fp.changed) return null;
+          const sinceTs = Number(fp.savedAt ?? 0);
+          let changedCount = 0;
+          let earliestChangedAt = null;
+          if (fp.savedEntryVersions) {
+            const scopedVers = {};
+            for (const e of activePubEntries) {
+              if (!entryMatchesFinalScope(e, { scope: scopeKey, subtask })) continue;
+              scopedVers[e.id] = String(e.version ?? '');
+            }
+            const d = computeVersionDelta(scopedVers, fp.savedEntryVersions);
+            changedCount = d.changedCount;
+            earliestChangedAt = sinceTs > 0 ? sinceTs : now;
+          } else {
+            for (const e of activePubEntries) {
+              if (!entryMatchesFinalScope(e, { scope: scopeKey, subtask })) continue;
+              const upd = Number(e.updated_at ?? 0);
+              if (upd > sinceTs) {
+                changedCount += 1;
+                if (upd > 0 && (earliestChangedAt === null || upd < earliestChangedAt)) {
+                  earliestChangedAt = upd;
+                }
+              }
+            }
+          }
+          if (!forceRun && changedCount < cfg.minChangedEntries) return null;
+          return {
+            subtask,
+            domain,
+            project,
+            scopeKey,
+            changedCount,
+            lastSavedAt: sinceTs,
+            earliestChangedAt,
+          };
+        } catch {
+          return null;
+        }
+      };
+
+      if (cfg.autoDistillation) {
+        const domainIds = activePubEntries
+          .filter((e) => e.form === 'cognition' && e.cognition_kind === 'domain')
+          .map((e) => e.id);
+        if (domainIds.length > 0) {
+          for (const did of domainIds) {
+            const cand = evaluateCandidate({ subtask: 'domain_distillation', domain: did, project: null, scopeKey: did });
+            if (cand) candidates.push(cand);
+          }
+        } else {
+          const cand = evaluateCandidate({ subtask: 'domain_distillation', domain: null, project: null, scopeKey: 'global' });
+          if (cand) candidates.push(cand);
+        }
+      }
+
+      if (cfg.autoSynthesis) {
+        // Exclude parked / archived / done projects!
+        const projectIds = activePubEntries
+          .filter((e) => e.form === 'cognition' && e.cognition_kind === 'project' && !['parked', 'archived', 'done'].includes(e.project_status || 'active'))
+          .map((e) => e.id);
+        if (projectIds.length > 0) {
+          for (const pid of projectIds) {
+            const cand = evaluateCandidate({ subtask: 'cross_period_synthesis', domain: null, project: pid, scopeKey: pid });
+            if (cand) candidates.push(cand);
+          }
+        } else {
+          const cand = evaluateCandidate({ subtask: 'cross_period_synthesis', domain: null, project: null, scopeKey: 'global' });
+          if (cand) candidates.push(cand);
+        }
+      }
+
+      candidates.sort((a, b) =>
+        (a.lastSavedAt - b.lastSavedAt) ||
+        (b.changedCount - a.changedCount) ||
+        ((a.subtask === 'domain_distillation' ? 0 : 1) - (b.subtask === 'domain_distillation' ? 0 : 1)) ||
+        a.scopeKey.localeCompare(b.scopeKey),
+      );
+    }
+
+    topCandidate = candidates[0] ?? null;
+    if (cfg.scheduleMode === 'interval') {
+      const intervalMs = cfg.intervalHours * 3_600_000;
+      const anchor = lastPeriodicAt ?? topCandidate?.earliestChangedAt ?? null;
+      if (anchor != null) {
+        nextScheduledAt = anchor + intervalMs;
+      }
+      windowDue = lastPeriodicAt == null
+        ? Boolean(topCandidate)
+        : (nextScheduledAt != null && now >= nextScheduledAt);
+    } else {
+      const { latestSlot, nextSlot } = computeDailySlots(now, cfg.hour, cfg.minute);
+      if (lastPeriodicAt != null) {
+        if (lastPeriodicAt < latestSlot) {
+          windowDue = true;
+        } else if (cfg.maxRunsPerDay > 1 && periodicRunsToday < cfg.maxRunsPerDay && cfg.cooldownHours > 0 && now >= lastPeriodicAt + cfg.cooldownHours * 3_600_000) {
+          windowDue = true;
+        } else {
+          windowDue = false;
+        }
+      } else {
+        windowDue = now >= latestSlot && (
+          (now - latestSlot <= 30 * 60_000) ||
+          (topCandidate?.earliestChangedAt != null && topCandidate.earliestChangedAt <= latestSlot)
+        );
+      }
+      nextScheduledAt = windowDue ? latestSlot : nextSlot;
+    }
+
+    periodicDue = Boolean(topCandidate && (forceRun || (!dailyCapReached && !monthlyCapReached && !monthlyBudgetExceeded && !inCooldown && windowDue)));
+    if (periodicDue && !dueStage) {
+      dueStage = {
+        mode: 'final_learning',
+        subtask: topCandidate.subtask,
+        domain: topCandidate.domain,
+        project: topCandidate.project,
+        scopeKey: topCandidate.scopeKey,
+        count: topCandidate.changedCount,
+        maxTargets: cfg.maxTargetsPerRun,
+        profile: sovereignProfile,
+        stage2Backend: stage2Res.backend,
+        ...(stage2Res.stageOverride ? { stageOverride: stage2Res.stageOverride } : {}),
+      };
+    }
+  }
+
+  let reason = 'idle';
+  if (!available) reason = stage2Res.reason || 'final_learning_unavailable';
+  else if (adjudicationDue) reason = 'pending_final';
+  else if (relearnAuditDue) reason = 'relearn_audit_due';
+  else if (periodicDue) reason = 'periodic_due';
+  else if (adjudicationCooldownUntil) reason = 'adjudication_cooldown';
+  else if (!cfg.enabled) reason = 'periodic_disabled';
+  else if (monthlyBudgetExceeded) reason = 'monthly_budget_cap_reached';
+  else if (monthlyCapReached) reason = 'monthly_run_cap_reached';
+  else if (!topCandidate) reason = 'below_min_changes';
+  else if (dailyCapReached) reason = 'daily_run_cap_reached';
+  else if (inCooldown) reason = 'cooldown_active';
+  else if (!windowDue) reason = 'not_scheduled';
+
+  return {
+    available,
+    enabled: cfg.enabled,
+    periodicMode: cfg.periodicMode,
+    backend: stage2Res.backend,
+    profileId: sovereignProfile,
+    config: cfg,
+    pendingFinalCount,
+    adjudicationDue,
+    adjudicationCooldownUntil,
+    relearnAuditDue,
+    unauditedRelearnRunId,
+    periodicDue,
+    periodicRunsToday,
+    maxRunsPerDay: cfg.maxRunsPerDay,
+    periodicRunsThisMonth,
+    maxRunsPerMonth: cfg.maxRunsPerMonth,
+    monthlyFinalSpendUsd,
+    monthlyBudgetSoftUsd: cfg.monthlyBudgetSoftUsd,
+    lastPeriodicAt,
+    nextScheduledAt,
+    cooldownUntil,
+    reason,
+    dueStage,
+    hasBaseline: radar.hasBaseline,
+    radarSummary: {
+      hasBaseline: radar.hasBaseline,
+      baselineSavedAt: radar.baselineSavedAt,
+      pressureScore: radar.pressureScore,
+      deltaChangedCount: radar.delta.changedCount,
+      deltaAdded: radar.delta.added.length,
+      deltaModified: radar.delta.modified.length,
+      deltaDeleted: radar.delta.deleted.length,
+      ...radar.summary,
+    },
+    candidates: candidates.slice(0, 50),
+  };
+}
+
+// Shared Stage-4 strong-model backend resolver (honors BOTH policy.models.finalLearning & policy.dreaming)
 export function resolveStage2Backend(policy = {}, { explicitProfileId = null } = {}) {
   const dream = policy?.dreaming ?? {};
-  const configured = VALID_STAGE2_BACKENDS.includes(dream.stage2Backend) ? dream.stage2Backend : 'auto';
-  const sovId = explicitProfileId || dream.sovereignProfile || null;
+  const finalRole = policy?.models?.finalLearning ?? {};
+  const dreamBackend = normalizeStage2BackendName(dream.stage2Backend);
+  const roleBackend = normalizeStage2BackendName(finalRole.backend);
+  const configured = dreamBackend !== 'auto' ? dreamBackend : (roleBackend !== 'auto' ? roleBackend : 'auto');
+  const sovId = explicitProfileId || finalRole.profile || dream.sovereignProfile || null;
 
   if (configured === 'deepseek_max') {
     const baseId = explicitProfileId || dream.profile || 'ds';
@@ -124,7 +603,7 @@ export function resolveStage2Backend(policy = {}, { explicitProfileId = null } =
     }
     return { backend: 'external_profile', autoDispatch: true, profileId: sovId, stageOverride: null, reason: null };
   }
-  // 'auto' (default): honor sovereignProfile if configured (backward compatible!), else work_model handoff
+  // 'auto' (default): honor sovereignProfile / models.finalLearning.profile if configured, else work_model handoff
   if (sovId) {
     return { backend: 'external_profile', autoDispatch: true, profileId: sovId, stageOverride: null, reason: null };
   }
@@ -566,10 +1045,9 @@ export function evaluateDreamingSchedule({ root, stateDb, indexDb = null, idleMs
   const formalRoleProf = resolveRoleModelConfig(policy, 'formalLearning')?.profile ?? dream.profile ?? 'ds';
   const preRoleProf = resolveRoleModelConfig(policy, 'prelearning')?.profile ?? formalRoleProf;
   const clsRoleProf = resolveRoleModelConfig(policy, 'classification')?.profile ?? dream.classificationProfile ?? policy.learning?.classifierProfileId ?? formalRoleProf;
-  const finalRoleCfg = resolveRoleModelConfig(policy, 'finalLearning');
   const stage2Res = resolveStage2Backend(policy);
-  const sovereignProfile = finalRoleCfg?.profile || (stage2Res.autoDispatch ? stage2Res.profileId : null);
-  const finalLearningAvailable = Boolean(sovereignProfile);
+  const sovereignProfile = stage2Res.autoDispatch ? stage2Res.profileId : null;
+  const finalLearningAvailable = Boolean(stage2Res.autoDispatch && sovereignProfile);
 
   const useWork = dream.useCollectedWork !== false;
   // H01: Evaluate historical backlog plan using the shared planner (no hardcoded dates!)
@@ -592,15 +1070,20 @@ export function evaluateDreamingSchedule({ root, stateDb, indexDb = null, idleMs
     ? pendingCorpus
     : Math.max(0, pendingCorpus - (backlogPlan.deferredActiveSessionCount ?? 0));
 
-  // Avoid redundant domain_distillation when input fingerprint has NOT changed (§9.3, T12, F10)
-  let distillationChanged = false;
-  if (indexDb && finalLearningAvailable) {
-    try {
-      const fpCheck = checkDistillationInputChanged(stateDb, indexDb, { scope: 'global', subtask: 'domain_distillation' });
-      distillationChanged = fpCheck.changed;
-    } catch {}
-  }
-  const autoDistillEligible = Boolean(dream.autoDistillation === true && finalLearningAvailable && distillationChanged);
+  // Independent low-frequency strong-model scheduler (adjudication / relearn_audit / periodic distillation & synthesis)
+  const finalLearningSchedule = evaluateFinalLearningSchedule({
+    root,
+    stateDb,
+    indexDb,
+    policy,
+    now,
+    forceRun,
+    host,
+    runtimeDir,
+  });
+  const distillationChanged = Boolean(finalLearningSchedule.candidates?.some((c) => c.subtask === 'domain_distillation'));
+  const relearnAuditEligible = Boolean(finalLearningSchedule.relearnAuditDue);
+  const periodicFinalEligible = Boolean(finalLearningSchedule.periodicDue);
 
   const counts = {
     pendingFeedback,
@@ -614,7 +1097,7 @@ export function evaluateDreamingSchedule({ root, stateDb, indexDb = null, idleMs
   const useFeedback = dream.useFeedbackTriggers !== false;
   const totalWorkEligible = useWork ? (unclassifiedCorpus + effectivePendingCorpus) : 0;
   const feedbackEligible = useFeedback ? pendingFeedback : 0;
-  const finalEligible = finalLearningAvailable ? pendingFinalCount : 0;
+  const finalEligible = finalLearningSchedule.adjudicationDue ? pendingFinalCount : 0;
   const queuedRelearnEligible = queuedRelearnCount;
 
   const earliestCandidates = [];
@@ -655,7 +1138,7 @@ export function evaluateDreamingSchedule({ root, stateDb, indexDb = null, idleMs
     nextScheduledAt = scheduleDue ? latestSlot : nextSlot;
   }
 
-  if (totalWorkEligible === 0 && feedbackEligible === 0 && finalEligible === 0 && queuedRelearnEligible === 0 && !autoDistillEligible) {
+  if (totalWorkEligible === 0 && feedbackEligible === 0 && finalEligible === 0 && queuedRelearnEligible === 0 && !relearnAuditEligible && !periodicFinalEligible) {
     const quiescenceHeld = useWork && !forceRun && (backlogPlan.deferredActiveSessionCount ?? 0) > 0;
     return {
       shouldRun: false,
@@ -669,6 +1152,7 @@ export function evaluateDreamingSchedule({ root, stateDb, indexDb = null, idleMs
       finalLearningAvailable,
       pendingFinalCount,
       stage2Backend: stage2Res.backend,
+      finalLearningSchedule,
       nextScheduledAt,
       scheduleSpec,
       stages: [],
@@ -676,11 +1160,12 @@ export function evaluateDreamingSchedule({ root, stateDb, indexDb = null, idleMs
     };
   }
 
-  if (!forceRun && runsToday >= (trigger.maxRunsPerDay ?? 100)) {
+  if (!forceRun && runsToday >= (trigger.maxRunsPerDay ?? 100) && !relearnAuditEligible && !periodicFinalEligible) {
     return {
       shouldRun: false,
       reason: 'daily_run_cap_reached',
       runsToday,
+      finalLearningSchedule,
       nextScheduledAt,
       scheduleSpec,
       stages: [],
@@ -690,10 +1175,11 @@ export function evaluateDreamingSchedule({ root, stateDb, indexDb = null, idleMs
 
   const thresholdEnabled = trigger.thresholdEnabled !== false;
   const scheduleEnabled = trigger.scheduleEnabled !== false;
-  if (!forceRun && !thresholdEnabled && !scheduleEnabled) {
+  if (!forceRun && !thresholdEnabled && !scheduleEnabled && !relearnAuditEligible && !periodicFinalEligible) {
     return {
       shouldRun: false,
       reason: 'triggers_disabled',
+      finalLearningSchedule,
       nextScheduledAt,
       scheduleSpec,
       stages: [],
@@ -707,17 +1193,18 @@ export function evaluateDreamingSchedule({ root, stateDb, indexDb = null, idleMs
   const feedbackThresholdMet = useFeedback && feedbackEligible >= feedbackThreshold;
   const finalThresholdMet = finalEligible >= 1;
   const queuedRelearnMet = queuedRelearnEligible >= 1;
-  const thresholdMet = workThresholdMet || feedbackThresholdMet || finalThresholdMet || queuedRelearnMet || autoDistillEligible;
+  const thresholdMet = workThresholdMet || feedbackThresholdMet || finalThresholdMet || queuedRelearnMet;
 
   const cooldownMs = Math.max(0, Number(trigger.cooldownMinutes ?? 60)) * 60_000;
   const cooldownUntil = lastDreamAt != null && cooldownMs > 0 ? lastDreamAt + cooldownMs : null;
   const inThresholdCooldown = Boolean(!forceRun && cooldownUntil && now < cooldownUntil);
   const scheduleEligibleNow = Boolean(scheduleEnabled && scheduleDue);
+  const fastWorkOrFeedbackScheduled = scheduleEligibleNow && (totalWorkEligible > 0 || feedbackEligible > 0 || queuedRelearnEligible > 0 || finalEligible > 0);
 
   let triggerReason = null;
   if (forceRun) {
     triggerReason = 'manual';
-  } else if (scheduleEligibleNow) {
+  } else if (fastWorkOrFeedbackScheduled) {
     triggerReason = scheduleSpec.mode === 'daily' ? 'daily' : 'interval';
   } else if (thresholdEnabled && thresholdMet && !inThresholdCooldown) {
     triggerReason = workThresholdMet
@@ -727,12 +1214,17 @@ export function evaluateDreamingSchedule({ root, stateDb, indexDb = null, idleMs
         : queuedRelearnMet
           ? 'queued-relearn'
           : 'pending-final';
+  } else if (relearnAuditEligible) {
+    triggerReason = 'relearn-audit';
+  } else if (periodicFinalEligible) {
+    triggerReason = 'final-schedule';
   } else if (thresholdEnabled && thresholdMet && inThresholdCooldown) {
     return {
       shouldRun: false,
       reason: 'cooldown_active',
       nextEligibleAt: cooldownUntil,
       cooldownUntil,
+      finalLearningSchedule,
       nextScheduledAt,
       scheduleSpec,
       stages: [],
@@ -742,6 +1234,7 @@ export function evaluateDreamingSchedule({ root, stateDb, indexDb = null, idleMs
     return {
       shouldRun: false,
       reason: scheduleEnabled && !thresholdEnabled ? 'not_scheduled' : 'below_threshold',
+      finalLearningSchedule,
       nextScheduledAt,
       cooldownUntil: inThresholdCooldown ? cooldownUntil : null,
       scheduleSpec,
@@ -758,6 +1251,7 @@ export function evaluateDreamingSchedule({ root, stateDb, indexDb = null, idleMs
       trigger: triggerReason,
       idleMs,
       requiredIdleMs,
+      finalLearningSchedule,
       nextScheduledAt,
       scheduleSpec,
       stages: [],
@@ -766,80 +1260,69 @@ export function evaluateDreamingSchedule({ root, stateDb, indexDb = null, idleMs
   }
 
   const stages = [];
-  if (queuedRelearnCount >= 1) {
-    stages.push({ mode: 'queued_relearn', count: queuedRelearnCount });
-  }
-  if (useFeedback && pendingFeedback >= (triggerReason === 'feedback-threshold' ? feedbackThreshold : 1)) {
-    stages.push({ mode: 'feedback_learning', count: pendingFeedback });
-  }
-  if (useWork && unclassifiedCorpus >= 1) {
-    stages.push({ mode: 'classification', count: unclassifiedCorpus, profile: clsRoleProf });
-  }
-  // H01 + F08: Partition historical backlog vs fresh daily increments BEFORE first freeze;
-  // route historical backlog through frozen run-scoped historical_prelearning while keeping fresh daily turns independent!
-  if (useWork && effectivePendingCorpus >= 1) {
-    if (backlogPlan.needsHistoricalPrelearning && !backlogPlan.activeHistoricalRun) {
-      stages.push({
-        mode: 'historical_prelearning',
-        scopeKind: 'historical_backlog',
-        count: backlogPlan.historicalCount ?? backlogPlan.unprelearnedCount,
-        profile: preRoleProf,
-        formalProfile: formalRoleProf,
-        spanDays: backlogPlan.spanDays,
-        historicalSpanDays: backlogPlan.historicalSpanDays ?? backlogPlan.spanDays,
-        distinctProjectCount: backlogPlan.distinctProjectCount,
-        unmappedCount: backlogPlan.unmappedCount,
-        freshCutoffAt: backlogPlan.freshCutoffAt ?? null,
-        reason: backlogPlan.reason,
-      });
-      if (effectiveFreshCount > 0) {
-        stages.push({
-          mode: 'formal_learning',
-          scopeKind: 'fresh_incremental',
-          count: effectiveFreshCount,
-          profile: formalRoleProf,
-          freshCutoffAt: backlogPlan.freshCutoffAt ?? null,
-        });
-      }
-    } else if (backlogPlan.activeHistoricalRun) {
-      if (effectiveFreshCount > 0) {
-        stages.push({
-          mode: 'formal_learning',
-          scopeKind: 'fresh_incremental',
-          count: effectiveFreshCount,
-          profile: formalRoleProf,
-          freshCutoffAt: backlogPlan.freshCutoffAt ?? null,
-        });
-      } else if (!backlogPlan.needsHistoricalPrelearning && (backlogPlan.historicalCount ?? 0) > 0) {
-        stages.push({
-          mode: 'formal_learning',
-          scopeKind: 'non_frozen',
-          count: backlogPlan.historicalCount,
-          profile: formalRoleProf,
-        });
-      }
-    } else {
-      stages.push({ mode: 'formal_learning', scopeKind: 'all_ready', count: effectivePendingCorpus, profile: formalRoleProf });
+  // When ONLY final_learning triggered (e.g. final-schedule / relearn-audit / pending-final), do NOT let fast stages starve it or bypass cooldowns!
+  if ((triggerReason === 'final-schedule' || triggerReason === 'relearn-audit' || triggerReason === 'pending-final') && finalLearningSchedule.dueStage) {
+    stages.push(finalLearningSchedule.dueStage);
+  } else {
+    if (queuedRelearnCount >= 1) {
+      stages.push({ mode: 'queued_relearn', count: queuedRelearnCount });
     }
-  }
-  if (pendingFinalCount > 0 && finalLearningAvailable) {
-    stages.push({
-      mode: 'final_learning',
-      subtask: 'adjudication',
-      count: pendingFinalCount,
-      profile: sovereignProfile,
-      stage2Backend: stage2Res.backend,
-      ...(stage2Res.stageOverride ? { stageOverride: stage2Res.stageOverride } : {}),
-    });
-  } else if (autoDistillEligible) {
-    stages.push({
-      mode: 'final_learning',
-      subtask: 'domain_distillation',
-      count: 0,
-      profile: sovereignProfile,
-      stage2Backend: stage2Res.backend,
-      ...(stage2Res.stageOverride ? { stageOverride: stage2Res.stageOverride } : {}),
-    });
+    if (useFeedback && pendingFeedback >= (triggerReason === 'feedback-threshold' ? feedbackThreshold : 1)) {
+      stages.push({ mode: 'feedback_learning', count: pendingFeedback });
+    }
+    if (useWork && unclassifiedCorpus >= 1) {
+      stages.push({ mode: 'classification', count: unclassifiedCorpus, profile: clsRoleProf });
+    }
+    // H01 + F08: Partition historical backlog vs fresh daily increments BEFORE first freeze;
+    // route historical backlog through frozen run-scoped historical_prelearning while keeping fresh daily turns independent!
+    if (useWork && effectivePendingCorpus >= 1) {
+      if (backlogPlan.needsHistoricalPrelearning && !backlogPlan.activeHistoricalRun) {
+        stages.push({
+          mode: 'historical_prelearning',
+          scopeKind: 'historical_backlog',
+          count: backlogPlan.historicalCount ?? backlogPlan.unprelearnedCount,
+          profile: preRoleProf,
+          formalProfile: formalRoleProf,
+          spanDays: backlogPlan.spanDays,
+          historicalSpanDays: backlogPlan.historicalSpanDays ?? backlogPlan.spanDays,
+          distinctProjectCount: backlogPlan.distinctProjectCount,
+          unmappedCount: backlogPlan.unmappedCount,
+          freshCutoffAt: backlogPlan.freshCutoffAt ?? null,
+          reason: backlogPlan.reason,
+        });
+        if (effectiveFreshCount > 0) {
+          stages.push({
+            mode: 'formal_learning',
+            scopeKind: 'fresh_incremental',
+            count: effectiveFreshCount,
+            profile: formalRoleProf,
+            freshCutoffAt: backlogPlan.freshCutoffAt ?? null,
+          });
+        }
+      } else if (backlogPlan.activeHistoricalRun) {
+        if (effectiveFreshCount > 0) {
+          stages.push({
+            mode: 'formal_learning',
+            scopeKind: 'fresh_incremental',
+            count: effectiveFreshCount,
+            profile: formalRoleProf,
+            freshCutoffAt: backlogPlan.freshCutoffAt ?? null,
+          });
+        } else if (!backlogPlan.needsHistoricalPrelearning && (backlogPlan.historicalCount ?? 0) > 0) {
+          stages.push({
+            mode: 'formal_learning',
+            scopeKind: 'non_frozen',
+            count: backlogPlan.historicalCount,
+            profile: formalRoleProf,
+          });
+        }
+      } else {
+        stages.push({ mode: 'formal_learning', scopeKind: 'all_ready', count: effectivePendingCorpus, profile: formalRoleProf });
+      }
+    }
+    if (finalLearningSchedule.dueStage) {
+      stages.push(finalLearningSchedule.dueStage);
+    }
   }
 
   return {
@@ -853,6 +1336,7 @@ export function evaluateDreamingSchedule({ root, stateDb, indexDb = null, idleMs
     finalLearningAvailable,
     pendingFinalCount,
     distillationChanged,
+    finalLearningSchedule,
     backlogPlan: {
       needsHistoricalPrelearning: backlogPlan.needsHistoricalPrelearning,
       historicalCount: backlogPlan.historicalCount ?? backlogPlan.unprelearnedCount,

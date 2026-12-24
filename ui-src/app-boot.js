@@ -73,29 +73,59 @@
         el('span', { textContent: 'MCP 进程已安全退出。请在宿主 MCP Servers 设置中重启 ym-memory，然后关闭并重开本面板。' }),
       ]);
     }
-    if (!STATE.uiOutdated) return null;
-    const msg = STATE.uiLiveSwapBlocked
-      ? ('新版面板（' + STATE.diskUiBuildId + '）已热加载到服务端缓存；当前宿主限制原地脚本更新，请关闭并重开本面板标签切换（数据已保持最新）。')
-      : ('检测到新版面板（' + STATE.diskUiBuildId + '）已就绪，点击即可原地热更新，无需关闭标签或重启 MCP。');
-    return el('div', { className: 'ym-update-banner', role: 'alert' }, [
-      el('span', { textContent: msg }),
-      el('div', { className: 'ym-row' }, [
-        el('button', {
-          type: 'button', className: 'ym-btn ym-btn-sm ym-btn-primary',
-          disabled: Boolean(STATE.restarting),
-          onClick: () => restartMcp('worker'),
-        }, STATE.restarting ? '热更新中…' : (STATE.uiLiveSwapBlocked ? '重新加载后台引擎' : '立即热更新界面')),
-        el('button', {
-          type: 'button', className: 'ym-btn ym-btn-sm ym-btn-danger',
-          disabled: Boolean(STATE.restarting),
-          onClick: () => showConfirm(
-            '退出 MCP 进程',
-            '注意：Antigravity 不会自动拉起已退出的 MCP 进程，退出后需在宿主 MCP Servers 设置中手动重启。仅在更新主线程协议时才需要此操作，确认退出？',
-            () => restartMcp('process'),
-          ),
-        }, '退出 MCP 进程'),
-      ]),
-    ]);
+    if (STATE.uiOutdated) {
+      const msg = STATE.uiLiveSwapBlocked
+        ? ('新版面板（' + STATE.diskUiBuildId + '）已热加载到服务端缓存；当前宿主限制原地脚本更新，请关闭并重开本面板标签切换（数据已保持最新）。')
+        : ('检测到新版面板（' + STATE.diskUiBuildId + '）已就绪，点击即可原地热更新，无需关闭标签或重启 MCP。');
+      return el('div', { className: 'ym-update-banner', role: 'alert' }, [
+        el('span', { textContent: msg }),
+        el('div', { className: 'ym-row' }, [
+          el('button', {
+            type: 'button', className: 'ym-btn ym-btn-sm ym-btn-primary',
+            disabled: Boolean(STATE.restarting),
+            onClick: () => restartMcp('worker'),
+          }, STATE.restarting ? '热更新中…' : (STATE.uiLiveSwapBlocked ? '重新加载后台引擎' : '立即热更新界面')),
+          el('button', {
+            type: 'button', className: 'ym-btn ym-btn-sm ym-btn-danger',
+            disabled: Boolean(STATE.restarting),
+            onClick: () => showConfirm(
+              '退出 MCP 进程',
+              '注意：Antigravity 不会自动拉起已退出的 MCP 进程，退出后需在宿主 MCP Servers 设置中手动重启。仅在更新主线程协议时才需要此操作，确认退出？',
+              () => restartMcp('process'),
+            ),
+          }, '退出 MCP 进程'),
+        ]),
+      ]);
+    }
+    const upd = STATE.updateInfo;
+    if (upd && upd.hasUpdate && upd.latestVersion && STATE.updateBannerDismissedVer !== upd.latestVersion) {
+      const canAuto = Boolean(upd.canAutoUpdate);
+      return el('div', { className: 'ym-update-banner', role: 'status' }, [
+        el('span', {
+          textContent: '发现新版本 v' + upd.latestVersion + '（当前 v' + (upd.currentVersion || '') + '）' + (canAuto ? '：点击即可安全无损自动更新，保留全部记忆与配置。' : '：当前为本地开发仓，请手动拉取更新。'),
+        }),
+        el('div', { className: 'ym-row' }, [
+          canAuto ? el('button', {
+            type: 'button', className: 'ym-btn ym-btn-sm ym-btn-primary',
+            disabled: Boolean(STATE.updateApplying),
+            onClick: () => showConfirm(
+              '更新插件至 v' + upd.latestVersion,
+              '将从官方 GitHub 仓（' + (upd.repo || 'YM-XH/carbon-memory') + '）下载代码包并仅覆盖白名单代码文件，绝不触碰 memory/、corpus/、config/ 与 .ym-runtime/。确认立即更新并热重载？',
+              () => g.ymApplyPluginUpdate && g.ymApplyPluginUpdate(),
+            ),
+          }, STATE.updateApplying ? '更新中…' : '立即自动更新') : null,
+          upd.releaseUrl ? el('button', {
+            type: 'button', className: 'ym-btn ym-btn-sm',
+            onClick: () => g.YM.openHostLink && g.YM.openHostLink(upd.releaseUrl),
+          }, '查看 Release ↗') : null,
+          el('button', {
+            type: 'button', className: 'ym-btn ym-btn-sm',
+            onClick: () => { STATE.updateBannerDismissedVer = upd.latestVersion; triggerRender(); },
+          }, '暂不提示'),
+        ]),
+      ]);
+    }
+    return null;
   }
 
   function render() {
@@ -205,6 +235,53 @@
     }
   }
 
+  async function checkPluginUpdate(force) {
+    if (STATE.updateChecking) return;
+    STATE.updateChecking = true;
+    triggerRender();
+    try {
+      const res = await callTool('ym_plugin_update', { action: 'check', force: Boolean(force) });
+      const upd = (res && res._meta && res._meta.update) || (res && res.update) || null;
+      if (upd) {
+        STATE.updateInfo = upd;
+        STATE.updateConfigDraft = null;
+      }
+      if (force && upd) {
+        showToast(upd.hasUpdate ? ('发现新版本 v' + upd.latestVersion) : (upd.ok ? ('已是最新版本 v' + upd.currentVersion) : ('检查失败：' + (upd.error || '网络异常'))));
+      }
+    } catch (err) {
+      if (force) showToast('检查更新失败：' + err.message);
+    } finally {
+      STATE.updateChecking = false;
+      triggerRender();
+    }
+  }
+
+  async function applyPluginUpdate() {
+    if (STATE.updateApplying) return;
+    STATE.updateApplying = true;
+    triggerRender();
+    try {
+      const res = await callTool('ym_plugin_update', { action: 'apply', confirmed: true });
+      const meta = (res && res._meta) || res || {};
+      const out = meta.updateResult || meta;
+      if (meta.update) STATE.updateInfo = meta.update;
+      if (out && out.updated) {
+        showToast('已更新至 v' + out.toVersion + '，正在热重载后台引擎…');
+        STATE.updateApplying = false;
+        triggerRender();
+        await restartMcp('worker');
+        return;
+      }
+      showToast(out && out.skipped ? ('已跳过自动更新：' + (out.reason || '')) : ((out && out.error) || '未执行更新'));
+    } catch (err) {
+      showToast('自动更新失败：' + err.message);
+    } finally {
+      STATE.updateApplying = false;
+      triggerRender();
+    }
+  }
+
   async function loadBalances(force) {
     try {
       STATE.balancesLoading = true;
@@ -240,6 +317,9 @@
       ]);
       if (disposed || seq !== refreshSeq) return;
       STATE.snapshot = (snapRes && snapRes._meta && snapRes._meta.snapshot) || null;
+      if (STATE.snapshot && STATE.snapshot.system && STATE.snapshot.system.update) {
+        STATE.updateInfo = STATE.snapshot.system.update;
+      }
       STATE.runtime = (snapRes && snapRes._meta && snapRes._meta.runtime) || null;
       if (STATE.snapshot && STATE.snapshot.dataRevision) {
         STATE.lastDataRevision = String(STATE.snapshot.dataRevision);
@@ -317,6 +397,9 @@
 
       const opsChanged = prevTodayOps === null || (STATE.lastTodayOpsCount !== null && STATE.lastTodayOpsCount !== prevTodayOps);
       if (!silent || opsChanged) loadBalances(false);
+      if (!silent && STATE.updateInfo && STATE.updateInfo.enabled && !STATE.updateInfo.cacheFresh) {
+        checkPluginUpdate(false);
+      }
       if (STATE.mode === 'settings' && STATE.settingsTab === 'usage') loadUsage();
       if (STATE.mode === 'settings' && STATE.settingsTab === 'dreaming') loadSchedule();
       if (STATE.mode === 'todo') loadConflicts();
@@ -589,6 +672,8 @@
   g.ymLoadLearningStatus = loadLearningStatus;
   g.ymLoadCorpusQueue = loadCorpusQueue;
   g.ymOpenCorpusDetail = openCorpusDetail;
+  g.ymCheckPluginUpdate = checkPluginUpdate;
+  g.ymApplyPluginUpdate = applyPluginUpdate;
   g.ymRestartMcp = restartMcp;
 
   const swappedFrom = g.__YM_HOT_SWAPPED_FROM__ || '';

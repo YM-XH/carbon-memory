@@ -710,9 +710,9 @@ export const DASHBOARD_APP_TOOLS = [
     profile: dInput,
     confirmed: dFlag,
   }, ['action'], localWrite),
-  appDef('ym_final_learning_pack', '导出统一最终学习任务包（裁决 / 跨期综合 / 领域精炼 / 重学审查，含服务端材料清单与数据访问鉴权）、受控补读证据、重取材过期案或通过统一结算路径回填结果。', {
-    action: dChoice('export_pack', 'settle_pack', 'list_packs', 'read_evidence', 'rematerialize_stale'),
-    subtask: dChoice('adjudication', 'cross_period_synthesis', 'domain_distillation', 'relearn_audit'),
+  appDef('ym_final_learning_pack', '导出统一最终学习任务包（全库冻结图谱 / 裁决 / 跨期综合 / 领域精炼 / 重学审查，含服务端材料清单与数据访问鉴权）、L0 结构雷达、基线标定、检查周期排期、自动执行强模型学习、受控补读证据、重取材过期案或通过统一结算路径回填结果。', {
+    action: dChoice('export_pack', 'settle_pack', 'list_packs', 'read_evidence', 'rematerialize_stale', 'check_schedule', 'run_auto', 'radar', 'seed_baseline'),
+    subtask: dChoice('adjudication', 'cross_period_synthesis', 'domain_distillation', 'relearn_audit', 'vault_atlas_synthesis'),
     packId: dInput,
     escalationId: dInput,
     recipientProfile: dInput,
@@ -725,6 +725,7 @@ export const DASHBOARD_APP_TOOLS = [
     until: dInput,
     maxTargets: { type: 'integer', minimum: 1, maximum: 200 },
     force: dFlag,
+    wait: dFlag,
     allowPartial: dFlag,
     evidenceRefs: { type: 'array', items: dObj, maxItems: 50 },
     requestId: dInput,
@@ -792,6 +793,15 @@ export const DASHBOARD_APP_TOOLS = [
     currency: { type: 'string', maxLength: 16 },
     note: { type: 'string', maxLength: 300 },
   }, [], localRead),
+  appDef('ym_plugin_update', '检测 GitHub 新版本、配置自动更新策略，或在确认后执行无损代码自动更新（绝不覆盖个人记忆与配置）。', {
+    action: dChoice('status', 'check', 'apply', 'config'),
+    force: dFlag,
+    confirmed: dFlag,
+    dryRun: dFlag,
+    enabled: dFlag,
+    autoUpdate: dFlag,
+    channel: dChoice('auto', 'stable', 'beta'),
+  }, ['action'], localWrite),
 ];
 
 export function listToolsForMcpMode(mode = 'default') {
@@ -1057,6 +1067,31 @@ function stripUnsupportedGeminiKeys(schema) {
   for (const [k, v] of Object.entries(schema)) {
     if (k === 'additionalProperties' || k === 'oneOf') continue;
     out[k] = stripUnsupportedGeminiKeys(v);
+  }
+  if (!out.type && Array.isArray(schema.oneOf) && schema.oneOf.length > 0) {
+    const picked = schema.oneOf.find((b) => b && b.type === 'array')
+      ?? schema.oneOf.find((b) => b && typeof b.type === 'string')
+      ?? null;
+    if (picked) {
+      const cleaned = stripUnsupportedGeminiKeys(picked);
+      for (const [k, v] of Object.entries(cleaned)) {
+        if (out[k] === undefined) out[k] = v;
+      }
+      if (picked.type === 'array' && !out.description) {
+        out.description = '按域或项目 ID 数组筛选（单个请放单元素数组）。';
+      }
+    }
+  }
+  if (out.type === 'object' && (!out.properties || typeof out.properties !== 'object' || Object.keys(out.properties).length === 0)) {
+    out.properties = {
+      platform: { type: 'string' },
+      scale: { type: 'string' },
+      version: { type: 'string' },
+      env: { type: 'string' },
+    };
+  }
+  if (Object.keys(out).length === 0) {
+    return { type: 'string' };
   }
   return out;
 }

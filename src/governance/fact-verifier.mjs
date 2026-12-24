@@ -238,6 +238,17 @@ function parseNumericParam(val) {
   return Number(s);
 }
 
+function parseQuantityParam(val) {
+  const s = normalizeParamValue(val).trim();
+  const m = s.match(/^(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*([A-Za-z%倍秒毫秒分钟小时美元]+)$/i);
+  if (!m) return null;
+  const num = Number(m[1]);
+  const unit = m[2].toLowerCase();
+  const info = UNIT_NORM_MAP.get(unit);
+  if (!Number.isFinite(num) || !info) return null;
+  return { raw: s, num, unit, family: info.family, base: num * info.scale };
+}
+
 function paramValuesEquivalent(a, b) {
   const sa = String(a ?? '');
   const sb = String(b ?? '');
@@ -246,6 +257,11 @@ function paramValuesEquivalent(a, b) {
   const nb = parseNumericParam(sb);
   if (Number.isFinite(na) && Number.isFinite(nb)) {
     return numsClose(na, nb);
+  }
+  const qa = parseQuantityParam(sa);
+  const qb = parseQuantityParam(sb);
+  if (qa && qb && qa.family === qb.family) {
+    return numsClose(qa.base, qb.base);
   }
   return false;
 }
@@ -787,6 +803,11 @@ export function verifyQuantitativeFacts({ proposedContent, proposedParameters = 
       if (isQualitativeOrRelationalVal(pv)) continue;
       if ([...bVals].some((bv) => paramValuesEquivalent(pv, bv))) continue;
       if (isValueBackedNearKeyInSource(normAllBacking, allBackingNums, leaf, pv)) continue;
+      const qpv = parseQuantityParam(pv);
+      if (qpv && [...bVals].some((bv) => Number.isFinite(parseNumericParam(bv)) && numsClose(parseNumericParam(bv), qpv.num))) {
+        const hasExactQty = allBackingNums.some((sn) => measurementsEquivalent({ num: qpv.num, unit: qpv.unit }, sn));
+        if (hasExactQty) continue;
+      }
       contradictions.push({
         kind: 'parameter_value_contradiction',
         key: k,

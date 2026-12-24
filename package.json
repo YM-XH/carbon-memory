@@ -1,8 +1,8 @@
 {
   "name": "ym-memory",
-  "version": "1.0.0-beta.1",
+  "version": "1.0.0-beta.2",
   "private": true,
-  "description": "Carbon Memory (YM-memory) 1.0.0-beta.1: local-first personal long-term memory system for Codex and Antigravity (Pure 5+1, dual SQLite, offline Dashboard v5, autonomous formal & final learning)",
+  "description": "Carbon Memory (YM-memory) 1.0.0-beta.2: local-first personal long-term memory system for Codex and Antigravity (Pure 5+1, dual SQLite, offline Dashboard v5, autonomous formal & final learning)",
   "type": "module",
   "bin": {
     "ym": "./ym-memory.mjs"

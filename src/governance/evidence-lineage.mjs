@@ -370,23 +370,74 @@ export function correlateMaintenanceAuditsWithCorpus(stateDb, indexDb, root, { o
 // Covers sorted entry versions, claims & root evidence refs, review_cases (id + version + status + evidence + updatedAt, NOT just count!),
 // entry_relations, and policyEpoch so new evidence ALWAYS invalidates fingerprint even if case count stays constant.
 
-export function computeDistillationFingerprint(indexDb, { scope = 'global', subtask = 'domain_distillation', policyEpoch = '0.16.0' } = {}) {
+export const DISTILLATION_SCHEMA_VERSION = 'v2-scheme-c';
+
+export function entryMatchesFinalScope(entryRow, { domain = null, project = null, scope = null, subtask = null } = {}) {
+  if (!entryRow) return false;
+  if (project) {
+    if (entryRow.id === project) return true;
+    const mems = parseJson(entryRow.memberships_json, []);
+    return Array.isArray(mems) && mems.some((m) => String(m?.id ?? m ?? '') === project);
+  }
+  if (domain) {
+    if (entryRow.id === domain || entryRow.knowledge_kind === domain) return true;
+    const mems = parseJson(entryRow.memberships_json, []);
+    if (Array.isArray(mems) && mems.some((m) => String(m?.id ?? m ?? '') === domain)) return true;
+    const tags = parseJson(entryRow.tags_json, []);
+    if (Array.isArray(tags) && tags.some((t) => String(t ?? '') === domain)) return true;
+    return false;
+  }
+  if (!scope || scope === 'global') return true;
+  if (subtask === 'cross_period_synthesis') {
+    if (entryRow.id === scope) return true;
+    const mems = parseJson(entryRow.memberships_json, []);
+    return Array.isArray(mems) && mems.some((m) => String(m?.id ?? m ?? '') === scope);
+  }
+  if (entryRow.id === scope || entryRow.knowledge_kind === scope) return true;
+  const mems = parseJson(entryRow.memberships_json, []);
+  if (Array.isArray(mems) && mems.some((m) => String(m?.id ?? m ?? '') === scope)) return true;
+  const tags = parseJson(entryRow.tags_json, []);
+  if (Array.isArray(tags) && tags.some((t) => String(t ?? '') === scope)) return true;
+  return false;
+}
+
+export function computeDistillationFingerprint(indexDb, { scope = 'global', subtask = 'domain_distillation', policyEpoch = DISTILLATION_SCHEMA_VERSION } = {}) {
   if (!indexDb) return sha256Canonical({ scope, subtask, policyEpoch, empty: true });
-  const entries = indexDb.prepare(`
-    SELECT id, version, lifecycle, publication, zone
-    FROM entries
-    WHERE space = 'main' AND lifecycle = 'active'
-    ORDER BY id ASC, version ASC
-  `).all();
-  const claims = indexDb.prepare(`
+  const isScoped = Boolean(scope && scope !== 'global');
+  let entries;
+  let scopedIdSet = null;
+  if (!isScoped) {
+    entries = indexDb.prepare(`
+      SELECT id, version, lifecycle, publication, zone
+      FROM entries
+      WHERE space = 'main' AND lifecycle = 'active'
+      ORDER BY id ASC, version ASC
+    `).all();
+  } else {
+    const allEntries = indexDb.prepare(`
+      SELECT id, version, lifecycle, publication, zone, knowledge_kind, memberships_json, tags_json
+      FROM entries
+      WHERE space = 'main' AND lifecycle = 'active'
+      ORDER BY id ASC, version ASC
+    `).all();
+    entries = allEntries.filter((e) => entryMatchesFinalScope(e, { scope, subtask }));
+    scopedIdSet = new Set(entries.map((e) => e.id));
+  }
+  let claims = indexDb.prepare(`
     SELECT entry_id, claim_id, claim_version, evidence_refs_json
     FROM entry_claims
     WHERE space = 'main'
     ORDER BY entry_id ASC, claim_id ASC, claim_version ASC
   `).all();
+  if (scopedIdSet) {
+    claims = claims.filter((c) => scopedIdSet.has(c.entry_id));
+  }
   let relations = [];
   try {
     relations = indexDb.prepare("SELECT from_id, rel_type, to_id, to_version FROM graph_edges WHERE space = 'main' ORDER BY from_id ASC, rel_type ASC, to_id ASC").all();
+    if (scopedIdSet) {
+      relations = relations.filter((r) => scopedIdSet.has(r.from_id) || scopedIdSet.has(r.to_id));
+    }
   } catch {}
   let cases = [];
   try {
@@ -406,6 +457,9 @@ export function computeDistillationFingerprint(indexDb, { scope = 'global', subt
       `).all();
     } catch {}
   }
+  if (scopedIdSet) {
+    cases = cases.filter((c) => scopedIdSet.has(c.id));
+  }
 
   return sha256Canonical({
     scope,
@@ -418,7 +472,7 @@ export function computeDistillationFingerprint(indexDb, { scope = 'global', subt
   });
 }
 
-export function checkDistillationInputChanged(stateDb, indexDb, { scope = 'global', subtask = 'domain_distillation', policyEpoch = '0.16.0' } = {}) {
+export function checkDistillationInputChanged(stateDb, indexDb, { scope = 'global', subtask = 'domain_distillation', policyEpoch = DISTILLATION_SCHEMA_VERSION } = {}) {
   const currentFingerprint = computeDistillationFingerprint(indexDb, { scope, subtask, policyEpoch });
   const kvKey = `distill_fp:${scope}:${subtask}`;
   const row = stateDb?.prepare?.('SELECT value_json FROM runtime_kv WHERE key = ?')?.get(kvKey);
@@ -427,14 +481,24 @@ export function checkDistillationInputChanged(stateDb, indexDb, { scope = 'globa
     changed: !prev || prev.fingerprint !== currentFingerprint,
     currentFingerprint,
     previousFingerprint: prev?.fingerprint ?? null,
+    savedAt: prev?.savedAt ?? null,
+    savedEntryVersions: prev?.entryVersions && typeof prev.entryVersions === 'object' ? prev.entryVersions : null,
     kvKey,
   };
 }
 
-export function saveDistillationFingerprint(stateDb, { scope = 'global', subtask = 'domain_distillation', fingerprint, processedRange = null, now = Date.now() } = {}) {
+export function saveDistillationFingerprint(stateDb, { scope = 'global', subtask = 'domain_distillation', fingerprint, processedRange = null, entryVersions = null, now = Date.now() } = {}) {
   if (!stateDb || stateDb._isReadOnly || !fingerprint) return false;
   const kvKey = `distill_fp:${scope}:${subtask}`;
+  const payload = {
+    scope,
+    subtask,
+    fingerprint,
+    processedRange,
+    ...(entryVersions && typeof entryVersions === 'object' ? { entryVersions } : {}),
+    savedAt: now,
+  };
   stateDb.prepare('INSERT OR REPLACE INTO runtime_kv(key, value_json, updated_at) VALUES (?, ?, ?)')
-    .run(kvKey, JSON.stringify({ scope, subtask, fingerprint, processedRange, savedAt: now }), now);
+    .run(kvKey, JSON.stringify(payload), now);
   return true;
 }

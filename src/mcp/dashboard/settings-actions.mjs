@@ -11,7 +11,7 @@ import {
   saveProviderProfile,
   STAGE_MODEL_DEFAULTS,
 } from '../../learning/providers.mjs';
-import { resolveDreamingScheduleSpec } from '../../learning/dreaming.mjs';
+import { resolveDreamingScheduleSpec, resolveFinalLearningConfig } from '../../learning/dreaming.mjs';
 import { resolveAllCorpusSources } from '../../corpus/source-resolver.mjs';
 import { launchDreamingCycle } from './learning-actions.mjs';
 import {
@@ -21,6 +21,7 @@ import {
   runPowerShellAsync,
   writeCredentialAsync,
 } from '../../platform/win-powershell.mjs';
+import { applySelfUpdate, checkForUpdates, readCachedUpdateStatus } from '../../platform/updater.mjs';
 import {
   buildUsageTimeSeries,
   defaultHomes,
@@ -226,17 +227,18 @@ export function savePluginSetting(root, stateDb, set, opts = {}) {
   } else if (key === 'sovereignProfile') {
     const raw = String(value ?? '').trim();
     if (!raw || raw === '仅工作模型写入（禁用后台批处理学习）') {
-      const next = savePolicy(root, { dreaming: { sovereignProfile: null } }, opts);
+      const next = savePolicy(root, { dreaming: { sovereignProfile: null }, models: { finalLearning: { profile: null } } }, opts);
       stateDb?.prepare('UPDATE visibility_state SET policy_epoch = ?, updated_at = ? WHERE singleton_id = 1').run(next.policyEpoch, Date.now());
     } else {
       const id = raw.includes(' · ') ? raw.split(' · ', 1)[0] : raw;
       const prof = loadProviderProfile(root, id, opts);
       if (!prof) throw new Error(`找不到模型档案 ${id}。`);
-      const next = savePolicy(root, { dreaming: { sovereignProfile: prof.id } }, opts);
+      const next = savePolicy(root, { dreaming: { sovereignProfile: prof.id }, models: { finalLearning: { profile: prof.id } } }, opts);
       stateDb?.prepare('UPDATE visibility_state SET policy_epoch = ?, updated_at = ? WHERE singleton_id = 1').run(next.policyEpoch, Date.now());
     }
   } else if (key === 'stage2Backend' && ['auto', 'deepseek_max', 'external_profile', 'work_model'].includes(value)) {
-    const next = savePolicy(root, { dreaming: { stage2Backend: value } }, opts);
+    const roleBackend = value === 'work_model' ? 'work_model_pack' : value;
+    const next = savePolicy(root, { dreaming: { stage2Backend: value }, models: { finalLearning: { backend: roleBackend } } }, opts);
     stateDb?.prepare('UPDATE visibility_state SET policy_epoch = ?, updated_at = ? WHERE singleton_id = 1').run(next.policyEpoch, Date.now());
   } else if (key === 'dreamingEnabled' && typeof value === 'boolean') {
     const next = savePolicy(root, { dreaming: { enabled: value } }, opts);
@@ -680,7 +682,41 @@ if ([string]::IsNullOrWhiteSpace($val)) { exit 2 }
           }
           incoming.trigger = trig;
         }
-        next = savePolicy(root, { dreaming: incoming }, opts);
+        if (incoming.finalLearning && typeof incoming.finalLearning === 'object') {
+          const curPolicy = loadPolicy(root, opts);
+          const mergedFl = { ...(curPolicy.dreaming?.finalLearning ?? {}), ...incoming.finalLearning };
+          const normFl = resolveFinalLearningConfig({ dreaming: { finalLearning: mergedFl } });
+          incoming.finalLearning = {
+            enabled: normFl.enabled,
+            periodicMode: normFl.periodicMode,
+            autoAdjudication: normFl.autoAdjudication,
+            autoDistillation: normFl.autoDistillation,
+            autoSynthesis: normFl.autoSynthesis,
+            autoRelearnAudit: normFl.autoRelearnAudit,
+            scheduleMode: normFl.scheduleMode,
+            dailyAt: normFl.dailyAt,
+            intervalHours: normFl.intervalHours,
+            cooldownHours: normFl.cooldownHours,
+            maxIntervalDays: normFl.maxIntervalDays,
+            adjudicationCooldownMinutes: normFl.adjudicationCooldownMinutes,
+            minChangedEntries: normFl.minChangedEntries,
+            minPressureScore: normFl.minPressureScore,
+            maxRunsPerDay: normFl.maxRunsPerDay,
+            maxRunsPerMonth: normFl.maxRunsPerMonth,
+            monthlyBudgetSoftUsd: normFl.monthlyBudgetSoftUsd,
+            maxTargetsPerRun: normFl.maxTargetsPerRun,
+            maxReadEntriesPerRun: normFl.maxReadEntriesPerRun,
+          };
+        }
+        const modelsFinalPatch = {};
+        if (Object.hasOwn(incoming, 'sovereignProfile')) {
+          modelsFinalPatch.profile = incoming.sovereignProfile || null;
+        }
+        if (incoming.stage2Backend && ['auto', 'deepseek_max', 'external_profile', 'work_model'].includes(incoming.stage2Backend)) {
+          modelsFinalPatch.backend = incoming.stage2Backend === 'work_model' ? 'work_model_pack' : incoming.stage2Backend;
+        }
+        const modelsPatch = Object.keys(modelsFinalPatch).length > 0 ? { finalLearning: modelsFinalPatch } : null;
+        next = savePolicy(root, { dreaming: incoming, ...(modelsPatch ? { models: modelsPatch } : {}) }, opts);
       }
       stateDb.prepare('UPDATE visibility_state SET policy_epoch = ?, updated_at = ? WHERE singleton_id = 1').run(next.policyEpoch, Date.now());
       let schedule = await getScheduleStatusCached(root, { force: true, deps });
@@ -859,6 +895,54 @@ if ([string]::IsNullOrWhiteSpace($val)) { exit 2 }
           profiles: profileBreakdown,
         },
       };
+    }
+
+    case 'ym_plugin_update': {
+      const action = args.action || 'status';
+      const policy = loadPolicy(root, opts);
+      const updaterDeps = deps?.updater ?? {};
+      if (action === 'status') {
+        return { update: readCachedUpdateStatus(root, { policy, host: opts.host, runtimeDir: opts.runtimeDir, deps: updaterDeps }) };
+      }
+      if (action === 'check') {
+        const update = await checkForUpdates({
+          root,
+          policy,
+          host: opts.host,
+          runtimeDir: opts.runtimeDir,
+          force: Boolean(args.force),
+          channel: args.channel ?? null,
+          deps: updaterDeps,
+        });
+        return { update };
+      }
+      if (action === 'config') {
+        const patchUpdates = {};
+        if (typeof args.enabled === 'boolean') patchUpdates.enabled = args.enabled;
+        if (typeof args.autoUpdate === 'boolean') patchUpdates.autoUpdate = args.autoUpdate;
+        if (args.channel && ['auto', 'stable', 'beta'].includes(args.channel)) patchUpdates.channel = args.channel;
+        const nextPolicy = savePolicy(root, { updates: patchUpdates }, opts);
+        const update = readCachedUpdateStatus(root, { policy: nextPolicy, host: opts.host, runtimeDir: opts.runtimeDir, deps: updaterDeps });
+        return { ok: true, update };
+      }
+      if (action === 'apply') {
+        if (!args.dryRun && args.confirmed !== true) {
+          throw Object.assign(new Error('执行自动更新需要显式确认（confirmed=true）。'), { code: 'CONFIRMATION_REQUIRED' });
+        }
+        const updateResult = await applySelfUpdate({
+          root,
+          policy,
+          host: opts.host,
+          runtimeDir: opts.runtimeDir,
+          force: Boolean(args.force),
+          dryRun: Boolean(args.dryRun),
+          channel: args.channel ?? null,
+          deps: updaterDeps,
+        });
+        const update = readCachedUpdateStatus(root, { policy, host: opts.host, runtimeDir: opts.runtimeDir, deps: updaterDeps });
+        return { ok: Boolean(updateResult.ok), updateResult, update };
+      }
+      throw new Error(`未知的更新操作：${action}`);
     }
 
     default:

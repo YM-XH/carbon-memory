@@ -2,11 +2,12 @@ import { CARBON_VERSION, resolveLayout } from '../../core/constants.mjs';
 import { loadPolicy } from '../../core/policy.mjs';
 import { readVisibilityState } from '../../storage/sqlite-db.mjs';
 import { listProviderProfiles, resolveStageModelConfig, STAGE_MODEL_DEFAULTS } from '../../learning/providers.mjs';
-import { evaluateDreamingSchedule, readLastDreamCheck, resolveDreamingScheduleSpec } from '../../learning/dreaming.mjs';
+import { evaluateDreamingSchedule, readLastDreamCheck, resolveDreamingScheduleSpec, resolveFinalLearningConfig } from '../../learning/dreaming.mjs';
 import { isTaskOrphanedRunning } from '../../learning/scheduler.mjs';
 import { VALID_TARGET_ZONES } from '../../learning/classifier.mjs';
 import { queryActiveWorkCheckpoints } from '../../domain/work-progress.mjs';
 import { readLastCollectionState, resolveAllCorpusSources } from '../../corpus/source-resolver.mjs';
+import { readCachedUpdateStatus } from '../../platform/updater.mjs';
 import {
   countBy,
   CORPUS_PLATFORMS,
@@ -151,6 +152,8 @@ function summarizeRecentTasks(stateDb, limit = 12) {
       id: t.task_id,
       taskId: t.task_id,
       mode: t.mode,
+      subtask: t.subtask ?? null,
+      scope: parseJsonSafe(t.scope_json, null),
       origin: t.origin,
       profileId: t.profile_id,
       includeMemoryContext: Boolean(t.include_memory_context),
@@ -723,7 +726,8 @@ export async function buildDashboardSnapshot({ root, stateDb, indexDb, workHandl
       library: layout.root,
       state: layout.runtimeDir,
       source: 'Codex / Antigravity',
-      scopeNote: `YM-memory ${CARBON_VERSION} · 纯 5+1 架构 · 两阶段 7 模式学习 · 原生 Dashboard v5。`,
+      scopeNote: `YM-memory ${CARBON_VERSION} · 纯 5+1 架构 · 自主正式与方案 C 强模型学习 · 原生 Dashboard v5。`,
+      update: readCachedUpdateStatus(root, { policy, host, runtimeDir }),
     },
     profile: activeProfileId,
     activeProfile: activeProfile ? {
@@ -783,6 +787,8 @@ export async function buildDashboardSnapshot({ root, stateDb, indexDb, workHandl
       allowRemote: Boolean(policy.dreaming?.allowRemote),
       sovereignProfile: policy.dreaming?.sovereignProfile ?? null,
       stage2Backend: policy.dreaming?.stage2Backend ?? 'auto',
+      finalLearning: resolveFinalLearningConfig(policy),
+      finalLearningSchedule: dreamEval.finalLearningSchedule ?? null,
       pendingSovereignCount,
       collectionEnabled: collectionActive,
       profileChanged: false,

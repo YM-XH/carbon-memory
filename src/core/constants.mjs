@@ -2,25 +2,63 @@ import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 
-export const CARBON_VERSION = '1.0.0-beta.1';
-export const PROTOCOL_VERSION = 'ym-memory/1.0.0-beta.1';
+export const CARBON_VERSION = '1.0.0-beta.2';
+export const PROTOCOL_VERSION = 'ym-memory/1.0.0-beta.2';
 export const INDEX_SCHEMA_VERSION = 3;
 export const MIN_WRITER_VERSION = '0.16.0';
 export const TOKENIZER_VERSION = 'carbon-tok-v2';
 export const MCP_PROTOCOL_VERSION = '2025-06-18';
 
+const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/;
+
+export function normalizeSemver(raw) {
+  const cleaned = String(raw ?? '').trim().replace(/^[vV]+/, '').split('+', 1)[0].trim();
+  const m = SEMVER_RE.exec(cleaned);
+  if (!m) return null;
+  const core = `${Number.parseInt(m[1], 10)}.${Number.parseInt(m[2], 10)}.${Number.parseInt(m[3], 10)}`;
+  return m[4] ? `${core}-${m[4]}` : core;
+}
+
 export function compareSemver(a, b) {
-  const parse = (v) => String(v ?? '0.0.0').trim().replace(/^v/i, '').split('.').map((p) => {
-    const n = Number.parseInt(p, 10);
-    return Number.isFinite(n) ? n : 0;
-  });
-  const pa = parse(a);
-  const pb = parse(b);
+  const na = normalizeSemver(a);
+  const nb = normalizeSemver(b);
+  if (!na || !nb) {
+    if (na === nb) return 0;
+    return na ? 1 : -1;
+  }
+  const split = (v) => {
+    const idx = v.indexOf('-');
+    if (idx < 0) return { core: v.split('.').map(Number), pre: [] };
+    return { core: v.slice(0, idx).split('.').map(Number), pre: v.slice(idx + 1).split('.') };
+  };
+  const sa = split(na);
+  const sb = split(nb);
   for (let i = 0; i < 3; i++) {
-    const da = pa[i] ?? 0;
-    const db = pb[i] ?? 0;
-    if (da > db) return 1;
-    if (da < db) return -1;
+    if (sa.core[i] > sb.core[i]) return 1;
+    if (sa.core[i] < sb.core[i]) return -1;
+  }
+  const pa = sa.pre;
+  const pb = sb.pre;
+  if (pa.length === 0 && pb.length === 0) return 0;
+  if (pa.length === 0) return 1;
+  if (pb.length === 0) return -1;
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    if (i >= pa.length) return -1;
+    if (i >= pb.length) return 1;
+    const xa = pa[i];
+    const xb = pb[i];
+    const da = /^\d+$/.test(xa);
+    const db = /^\d+$/.test(xb);
+    if (da && db) {
+      const naPart = Number(xa);
+      const nbPart = Number(xb);
+      if (naPart !== nbPart) return naPart > nbPart ? 1 : -1;
+    } else if (da !== db) {
+      return da ? -1 : 1;
+    } else if (xa !== xb) {
+      return xa > xb ? 1 : -1;
+    }
   }
   return 0;
 }
