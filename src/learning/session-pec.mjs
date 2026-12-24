@@ -195,6 +195,139 @@ export function computeDynamicPecThresholds({
   };
 }
 
+export const DEFAULT_PROVIDER_CACHE_TTL_MS = Object.freeze({
+  gemini: 5 * 60_000,
+  anthropic: 5 * 60_000,
+  openai: 10 * 60_000,
+  deepseek: 15 * 60_000,
+  default: 10 * 60_000,
+});
+
+export const DEFAULT_IDLE_ROLLOVER_MIN_TURNS_TOKENS = 4_000;
+
+function parseNonNegFiniteNumber(val) {
+  if (val === null || val === undefined || val === '' || typeof val === 'boolean') return null;
+  if (typeof val === 'string' && !val.trim()) return null;
+  const n = Number(val);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+export function buildSessionModelKey(profile = null) {
+  if (!profile || typeof profile !== 'object') return null;
+  const provider = String(profile.provider ?? '').trim().toLowerCase();
+  const model = String(profile.model ?? '').trim().toLowerCase();
+  if (!provider && !model) return null;
+  return `${provider || 'unknown'}:${model || 'unknown'}`;
+}
+
+export function resolveSessionCacheTtlMs(profile = null, policy = null) {
+  const provider = String(profile?.provider ?? '').trim().toLowerCase();
+  const candidates = [
+    profile?.sessionCacheTtlMs,
+    policy?.learning?.sessionCacheTtlMs,
+    provider ? policy?.learning?.providerCacheTtlMs?.[provider] : undefined,
+    policy?.learning?.providerCacheTtlMs?.default,
+    provider ? DEFAULT_PROVIDER_CACHE_TTL_MS[provider] : undefined,
+    DEFAULT_PROVIDER_CACHE_TTL_MS.default,
+  ];
+  for (const c of candidates) {
+    const parsed = parseNonNegFiniteNumber(c);
+    if (parsed !== null) return parsed;
+  }
+  return DEFAULT_PROVIDER_CACHE_TTL_MS.default;
+}
+
+export function resolveIdleRolloverMinTurnsTokens(profile = null, policy = null) {
+  const candidates = [
+    profile?.sessionIdleRolloverMinTurnsTokens,
+    policy?.learning?.sessionIdleRolloverMinTurnsTokens,
+    DEFAULT_IDLE_ROLLOVER_MIN_TURNS_TOKENS,
+  ];
+  for (const c of candidates) {
+    const parsed = parseNonNegFiniteNumber(c);
+    if (parsed !== null) return Math.round(parsed);
+  }
+  return DEFAULT_IDLE_ROLLOVER_MIN_TURNS_TOKENS;
+}
+
+export function evaluateSessionCachePreRollover({
+  storedTurns = [],
+  storedTurnsRaw = null,
+  storedModelKey = null,
+  currentModelKey = null,
+  lastActivityAt = null,
+  profile = null,
+  policy = null,
+  now = Date.now(),
+} = {}) {
+  const prevModel = typeof storedModelKey === 'string' && storedModelKey.trim()
+    ? storedModelKey.trim().toLowerCase()
+    : null;
+  const curModel = typeof currentModelKey === 'string' && currentModelKey.trim()
+    ? currentModelKey.trim().toLowerCase()
+    : buildSessionModelKey(profile);
+  const ttlMs = resolveSessionCacheTtlMs(profile, policy);
+  const minTurnsTokens = resolveIdleRolloverMinTurnsTokens(profile, policy);
+  const lastTs = parseNonNegFiniteNumber(lastActivityAt);
+  const idleMs = lastTs !== null && lastTs > 0 ? Math.max(0, now - lastTs) : null;
+
+  if (!Array.isArray(storedTurns) || storedTurns.length === 0) {
+    return {
+      shouldRollover: false,
+      reason: 'no_turns',
+      turnsTokens: 0,
+      idleMs,
+      ttlMs,
+      minTurnsTokens,
+      previousModelKey: prevModel,
+      currentModelKey: curModel,
+    };
+  }
+
+  const turnsTokens = estimateTokens(
+    typeof storedTurnsRaw === 'string' ? storedTurnsRaw : JSON.stringify(storedTurns),
+  );
+
+  // Model switch always takes precedence (different models never share KV cache)
+  if (prevModel && curModel && prevModel !== curModel) {
+    return {
+      shouldRollover: true,
+      reason: 'model_switched',
+      turnsTokens,
+      idleMs,
+      ttlMs,
+      minTurnsTokens,
+      previousModelKey: prevModel,
+      currentModelKey: curModel,
+    };
+  }
+
+  // Idle TTL expiration on substantial cold turn history
+  if (ttlMs > 0 && idleMs !== null && idleMs >= ttlMs && turnsTokens >= minTurnsTokens) {
+    return {
+      shouldRollover: true,
+      reason: 'cache_ttl_expired',
+      turnsTokens,
+      idleMs,
+      ttlMs,
+      minTurnsTokens,
+      previousModelKey: prevModel,
+      currentModelKey: curModel,
+    };
+  }
+
+  return {
+    shouldRollover: false,
+    reason: 'warm',
+    turnsTokens,
+    idleMs,
+    ttlMs,
+    minTurnsTokens,
+    previousModelKey: prevModel,
+    currentModelKey: curModel,
+  };
+}
+
 // Continuous Learning Session Manager with byte-0 frozen prefix, Dynamic Generalized EOQ PEC/APEC & Brotli audit archiving (Spec §4.2.2)
 export class LearningSessionManager {
   constructor({ root, stateDb, host, runtimeDir } = {}) {
@@ -453,44 +586,26 @@ export class LearningSessionManager {
     };
   }
 
-  // Upgrade a segment whose frozen prefix protocol version is outdated while preserving history via bounded PEC summary.
-  rolloverSegmentForPrefixUpgrade({ convId, newFrozenPrefix, accessScopeHash = null, indexDb = null, now = Date.now() } = {}) {
-    const session = this.db.prepare('SELECT * FROM learning_sessions WHERE conv_id = ?').get(convId);
-    if (!session) return { action: 'none', segId: null, pecSummary: null };
-    const seg = this.db.prepare('SELECT * FROM conversation_segments WHERE seg_id = ?').get(session.active_seg_id);
-    if (!seg) return { action: 'none', segId: null, pecSummary: null };
-
-    let turns = [];
-    let prevSummary = null;
-    try { turns = JSON.parse(seg.committed_turns_json || '[]'); } catch {}
-    try { prevSummary = seg.pec_summary_json ? JSON.parse(seg.pec_summary_json) : null; } catch {}
-    if (!Array.isArray(turns)) turns = [];
-
+  // Shared atomic segment rollover preserving continuity anchors into bounded PEC summary
+  _performSegmentRollover({
+    session,
+    seg,
+    turns = [],
+    prevSummary = null,
+    frozenPrefixJson,
+    accessUpdates = {},
+    indexDb = null,
+    now = Date.now(),
+  }) {
     let access = {};
     try { access = JSON.parse(session.access_state_json || '{}') ?? {}; } catch {}
-    if (accessScopeHash) access.prefixAccessHash = accessScopeHash;
-
-    const prefixJson = JSON.stringify(newFrozenPrefix);
-    if (turns.length === 0 && !prevSummary) {
-      this.db.exec('BEGIN IMMEDIATE');
-      try {
-        this.db.prepare('UPDATE conversation_segments SET frozen_prefix_json = ? WHERE seg_id = ?')
-          .run(prefixJson, seg.seg_id);
-        this.db.prepare('UPDATE learning_sessions SET access_state_json = ?, token_watermark = ?, updated_at = ? WHERE conv_id = ?')
-          .run(JSON.stringify(access), estimateTokens(prefixJson), now, convId);
-        this.db.exec('COMMIT');
-      } catch (err) {
-        try { this.db.exec('ROLLBACK'); } catch {}
-        throw err;
-      }
-      return { action: 'prefix_updated_in_place', segId: seg.seg_id, pecSummary: null };
-    }
+    Object.assign(access, accessUpdates);
 
     const unitCountRow = this.db
       .prepare('SELECT COUNT(*) AS c FROM learning_units WHERE conv_id = ? AND seg_id = ? AND settled = 1')
-      .get(convId, seg.seg_id);
+      .get(session.conv_id, seg.seg_id);
     const settledUnits = Number(unitCountRow?.c ?? 0);
-    const anchors = this.collectSegmentAnchors(convId, seg.seg_id, {
+    const anchors = this.collectSegmentAnchors(session.conv_id, seg.seg_id, {
       turns,
       projectKey: session.project_key,
       indexDb,
@@ -516,20 +631,140 @@ export class LearningSessionManager {
         INSERT INTO conversation_segments (
           seg_id, conv_id, ordinal, frozen_prefix_json, apec_draft_json, pec_summary_json, committed_turns_json, created_at, closed_at
         ) VALUES (?, ?, ?, ?, NULL, ?, '[]', ?, NULL)
-      `).run(nextSegId, convId, nextOrdinal, prefixJson, JSON.stringify(summary), now);
+      `).run(nextSegId, session.conv_id, nextOrdinal, frozenPrefixJson, JSON.stringify(summary), now);
       this.db.prepare('UPDATE learning_sessions SET active_seg_id = ?, access_state_json = ?, token_watermark = ?, updated_at = ? WHERE conv_id = ?')
-        .run(nextSegId, JSON.stringify(access), estimateTokens(prefixJson + JSON.stringify(summary)), now, convId);
+        .run(nextSegId, JSON.stringify(access), estimateTokens(frozenPrefixJson + JSON.stringify(summary)), now, session.conv_id);
       this.db.exec('COMMIT');
     } catch (err) {
       try { this.db.exec('ROLLBACK'); } catch {}
       throw err;
     }
+    return { fromSegId: seg.seg_id, toSegId: nextSegId, segId: nextSegId, pecSummary: summary };
+  }
+
+  // Upgrade a segment whose frozen prefix protocol version is outdated while preserving history via bounded PEC summary.
+  rolloverSegmentForPrefixUpgrade({ convId, newFrozenPrefix, accessScopeHash = null, modelKey = null, indexDb = null, now = Date.now() } = {}) {
+    const session = this.db.prepare('SELECT * FROM learning_sessions WHERE conv_id = ?').get(convId);
+    if (!session) return { action: 'none', segId: null, pecSummary: null };
+    const seg = this.db.prepare('SELECT * FROM conversation_segments WHERE seg_id = ?').get(session.active_seg_id);
+    if (!seg) return { action: 'none', segId: null, pecSummary: null };
+
+    let turns = [];
+    let prevSummary = null;
+    try { turns = JSON.parse(seg.committed_turns_json || '[]'); } catch {}
+    try { prevSummary = seg.pec_summary_json ? JSON.parse(seg.pec_summary_json) : null; } catch {}
+    if (!Array.isArray(turns)) turns = [];
+
+    const normalizedModelKey = typeof modelKey === 'string' && modelKey.trim()
+      ? modelKey.trim().toLowerCase()
+      : null;
+
+    let access = {};
+    try { access = JSON.parse(session.access_state_json || '{}') ?? {}; } catch {}
+    if (accessScopeHash) access.prefixAccessHash = accessScopeHash;
+    if (normalizedModelKey) access.lastModelKey = normalizedModelKey;
+
+    const prefixJson = JSON.stringify(newFrozenPrefix);
+    if (turns.length === 0 && !prevSummary) {
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        this.db.prepare('UPDATE conversation_segments SET frozen_prefix_json = ? WHERE seg_id = ?')
+          .run(prefixJson, seg.seg_id);
+        this.db.prepare('UPDATE learning_sessions SET access_state_json = ?, token_watermark = ?, updated_at = ? WHERE conv_id = ?')
+          .run(JSON.stringify(access), estimateTokens(prefixJson), now, convId);
+        this.db.exec('COMMIT');
+      } catch (err) {
+        try { this.db.exec('ROLLBACK'); } catch {}
+        throw err;
+      }
+      return { action: 'prefix_updated_in_place', segId: seg.seg_id, pecSummary: null };
+    }
+
+    const rolled = this._performSegmentRollover({
+      session,
+      seg,
+      turns,
+      prevSummary,
+      frozenPrefixJson: prefixJson,
+      accessUpdates: {
+        ...(accessScopeHash ? { prefixAccessHash: accessScopeHash } : {}),
+        ...(normalizedModelKey ? { lastModelKey: normalizedModelKey } : {}),
+        lastLlmAt: null,
+      },
+      indexDb,
+      now,
+    });
     return {
       action: 'prefix_upgraded_segment',
-      fromSegId: seg.seg_id,
-      toSegId: nextSegId,
-      segId: nextSegId,
-      pecSummary: summary,
+      fromSegId: rolled.fromSegId,
+      toSegId: rolled.toSegId,
+      segId: rolled.segId,
+      pecSummary: rolled.pecSummary,
+    };
+  }
+
+  // Collapse cold/cross-model segment turns into a bounded PEC baton while keeping frozen_prefix_json 100% byte-identical.
+  rolloverSegmentForCacheInvalidation({ convId, reason = 'cache_ttl_expired', modelKey = null, accessScopeHash = null, indexDb = null, now = Date.now() } = {}) {
+    const session = this.db.prepare('SELECT * FROM learning_sessions WHERE conv_id = ?').get(convId);
+    if (!session) return { action: 'none', reason, segId: null, pecSummary: null };
+    const seg = this.db.prepare('SELECT * FROM conversation_segments WHERE seg_id = ?').get(session.active_seg_id);
+    if (!seg) return { action: 'none', reason, segId: null, pecSummary: null };
+
+    let turns = [];
+    let prevSummary = null;
+    try { turns = JSON.parse(seg.committed_turns_json || '[]'); } catch {}
+    try { prevSummary = seg.pec_summary_json ? JSON.parse(seg.pec_summary_json) : null; } catch {}
+    if (!Array.isArray(turns)) turns = [];
+
+    const normalizedModelKey = typeof modelKey === 'string' && modelKey.trim()
+      ? modelKey.trim().toLowerCase()
+      : null;
+
+    if (turns.length === 0) {
+      let access = {};
+      try { access = JSON.parse(session.access_state_json || '{}') ?? {}; } catch {}
+      let changed = false;
+      if (accessScopeHash && access.prefixAccessHash !== accessScopeHash) {
+        access.prefixAccessHash = accessScopeHash;
+        changed = true;
+      }
+      if (normalizedModelKey && access.lastModelKey !== normalizedModelKey) {
+        access.lastModelKey = normalizedModelKey;
+        changed = true;
+      }
+      if (changed) {
+        this.db.prepare('UPDATE learning_sessions SET access_state_json = ?, updated_at = ? WHERE conv_id = ?')
+          .run(JSON.stringify(access), now, convId);
+      }
+      return { action: 'none', reason, segId: seg.seg_id, pecSummary: prevSummary };
+    }
+
+    const droppedTurnsTokens = estimateTokens(seg.committed_turns_json || '[]');
+    const rolled = this._performSegmentRollover({
+      session,
+      seg,
+      turns,
+      prevSummary,
+      frozenPrefixJson: seg.frozen_prefix_json,
+      accessUpdates: {
+        ...(accessScopeHash ? { prefixAccessHash: accessScopeHash } : {}),
+        ...(normalizedModelKey ? { lastModelKey: normalizedModelKey } : {}),
+        lastLlmAt: null,
+        lastPreRolloverReason: reason,
+        lastPreRolloverAt: now,
+      },
+      indexDb,
+      now,
+    });
+    return {
+      action: 'cache_pre_rolled_over',
+      reason,
+      fromSegId: rolled.fromSegId,
+      toSegId: rolled.toSegId,
+      segId: rolled.segId,
+      droppedTurnsCount: turns.length,
+      droppedTurnsTokens,
+      pecSummary: rolled.pecSummary,
     };
   }
 
@@ -577,16 +812,26 @@ export class LearningSessionManager {
         .prepare("SELECT * FROM learning_sessions WHERE conv_id = ? AND status = 'active'")
         .get(explicitConversationId.trim());
       if (explicitRow && explicitRow.namespace === namespace && explicitRow.project_key === projectKey) {
-        const access = JSON.parse(explicitRow.access_state_json || '{}');
+        let access = {};
+        try { access = JSON.parse(explicitRow.access_state_json || '{}') ?? {}; } catch {}
         const modeCompatible = !mode || !access.mode || access.mode === mode;
         const autoAllowed = origin !== 'dream' || access.allowAutoLearning !== false;
         if (Boolean(access.includeMemoryContext) === Boolean(includeMemoryContext) && access.authScopeKey === authScopeKey && modeCompatible && autoAllowed) {
-          const mergedTopics = [...new Set([...JSON.parse(explicitRow.topics_json || '[]'), ...incomingTerms])].slice(0, 80);
-          this.db.prepare('UPDATE learning_sessions SET topics_json = ?, updated_at = ? WHERE conv_id = ?').run(
-            JSON.stringify(mergedTopics), now, explicitRow.conv_id,
-          );
           const seg = this.db.prepare('SELECT * FROM conversation_segments WHERE seg_id = ?').get(explicitRow.active_seg_id);
-          return { session: explicitRow, segment: seg, reused: true };
+          const mergedTopics = [...new Set([...JSON.parse(explicitRow.topics_json || '[]'), ...incomingTerms])].slice(0, 80);
+          const hasStoredTurns = typeof seg?.committed_turns_json === 'string' && seg.committed_turns_json.trim() !== '' && seg.committed_turns_json.trim() !== '[]';
+          if (access.lastLlmAt == null && hasStoredTurns && Number(explicitRow.updated_at) > 0) {
+            access.lastLlmAt = Number(explicitRow.updated_at);
+            this.db.prepare('UPDATE learning_sessions SET topics_json = ?, access_state_json = ?, updated_at = ? WHERE conv_id = ?').run(
+              JSON.stringify(mergedTopics), JSON.stringify(access), now, explicitRow.conv_id,
+            );
+          } else {
+            this.db.prepare('UPDATE learning_sessions SET topics_json = ?, updated_at = ? WHERE conv_id = ?').run(
+              JSON.stringify(mergedTopics), now, explicitRow.conv_id,
+            );
+          }
+          const refreshed = this.db.prepare('SELECT * FROM learning_sessions WHERE conv_id = ?').get(explicitRow.conv_id);
+          return { session: refreshed, segment: seg, reused: true };
         }
       }
     }
@@ -642,13 +887,23 @@ export class LearningSessionManager {
     }
 
     if (best) {
+      const seg = this.db.prepare('SELECT * FROM conversation_segments WHERE seg_id = ?').get(best.active_seg_id);
       const mergedTopics = [...new Set([...JSON.parse(best.topics_json || '[]'), ...incomingTerms])].slice(0, 80);
       const nextCat = best.category_id ?? categoryId ?? null;
-      this.db.prepare('UPDATE learning_sessions SET topics_json = ?, category_id = ?, updated_at = ? WHERE conv_id = ?').run(
-        JSON.stringify(mergedTopics), nextCat, now, best.conv_id,
-      );
+      let access = {};
+      try { access = JSON.parse(best.access_state_json || '{}') ?? {}; } catch {}
+      const hasStoredTurns = typeof seg?.committed_turns_json === 'string' && seg.committed_turns_json.trim() !== '' && seg.committed_turns_json.trim() !== '[]';
+      if (access.lastLlmAt == null && hasStoredTurns && Number(best.updated_at) > 0) {
+        access.lastLlmAt = Number(best.updated_at);
+        this.db.prepare('UPDATE learning_sessions SET topics_json = ?, category_id = ?, access_state_json = ?, updated_at = ? WHERE conv_id = ?').run(
+          JSON.stringify(mergedTopics), nextCat, JSON.stringify(access), now, best.conv_id,
+        );
+      } else {
+        this.db.prepare('UPDATE learning_sessions SET topics_json = ?, category_id = ?, updated_at = ? WHERE conv_id = ?').run(
+          JSON.stringify(mergedTopics), nextCat, now, best.conv_id,
+        );
+      }
       const refreshed = this.db.prepare('SELECT * FROM learning_sessions WHERE conv_id = ?').get(best.conv_id);
-      const seg = this.db.prepare('SELECT * FROM conversation_segments WHERE seg_id = ?').get(refreshed.active_seg_id);
       return { session: refreshed, segment: seg, reused: true };
     }
 
@@ -789,8 +1044,8 @@ export class LearningSessionManager {
   }
 
   // Append compacted committed turns (noise frames dropped & prior-turn reasoning_content stripped) to active conversation segment
-  appendCommittedTurns(convId, newTurns = [], { now = Date.now() } = {}) {
-    const session = this.db.prepare('SELECT active_seg_id FROM learning_sessions WHERE conv_id = ?').get(convId);
+  appendCommittedTurns(convId, newTurns = [], { now = Date.now(), modelKey = null } = {}) {
+    const session = this.db.prepare('SELECT active_seg_id, access_state_json FROM learning_sessions WHERE conv_id = ?').get(convId);
     if (!session) return null;
     const seg = this.db.prepare('SELECT committed_turns_json FROM conversation_segments WHERE seg_id = ?').get(session.active_seg_id);
     if (!seg) return null;
@@ -799,7 +1054,19 @@ export class LearningSessionManager {
     const combined = [...existing, ...cleanedNew];
     this.db.prepare('UPDATE conversation_segments SET committed_turns_json = ? WHERE seg_id = ?')
       .run(JSON.stringify(combined), session.active_seg_id);
-    this.db.prepare('UPDATE learning_sessions SET updated_at = ? WHERE conv_id = ?').run(now, convId);
+    if (cleanedNew.length > 0) {
+      let access = {};
+      try { access = JSON.parse(session.access_state_json || '{}') ?? {}; } catch {}
+      access.lastLlmAt = now;
+      const normalizedModelKey = typeof modelKey === 'string' && modelKey.trim()
+        ? modelKey.trim().toLowerCase()
+        : null;
+      if (normalizedModelKey) access.lastModelKey = normalizedModelKey;
+      this.db.prepare('UPDATE learning_sessions SET access_state_json = ?, updated_at = ? WHERE conv_id = ?')
+        .run(JSON.stringify(access), now, convId);
+    } else {
+      this.db.prepare('UPDATE learning_sessions SET updated_at = ? WHERE conv_id = ?').run(now, convId);
+    }
     return { segId: session.active_seg_id, totalTurns: combined.length };
   }
 

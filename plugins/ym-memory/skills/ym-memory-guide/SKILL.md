@@ -1,15 +1,15 @@
 ---
 name: ym-memory-guide
-description: Local guide for YM-memory in Codex and Antigravity — 1.0.0-beta.2 (Pure 5+1, user_maintained protection, autonomous 5-zone formal learning with stage_draft & patch_revise, Scheme C strong-model final learning, built-in update checker & auto-updater, and offline Dashboard v5).
+description: Local guide for YM-memory in Codex and Antigravity — 1.0.0-beta.3 (Pure 5+1, user_maintained protection, autonomous 5-zone formal learning with stage_draft & patch_revise, Scheme C strong-model final learning, built-in update checker & auto-updater, and offline Dashboard v5).
 ---
 
-# YM-memory 使用指南（1.0.0-beta.2）
+# YM-memory 使用指南（1.0.0-beta.3）
 
 YM-memory 是独立于具体大语言模型与 AI 平台的本地长期记忆系统（Windows-first），统一服务于 **Codex** 与 **Antigravity**。单文件入口 `ym-memory.mjs` 同时提供 stdio MCP、会话 Hook、CLI 与 `control-worker`；个人记忆库永远留存本地，公开版本仅通过白名单脚本 `npm run export:public` 发布纯框架（源码级零隐私泄露）。
 
 ---
 
-## 外部模型怎样使用记忆 · ym-memory/1.0.0-beta.2
+## 外部模型怎样使用记忆 · ym-memory/1.0.0-beta.3
 
 工作模型专注于完成当前任务、按需自主检索已有记忆，并仅在**用户明确要求**时执行记忆维护操作。日常学习与记忆积累由后台流水线持续完成，无须工作模型每轮主动提取知识或汇报进度。
 
@@ -33,7 +33,7 @@ YM-memory 是独立于具体大语言模型与 AI 平台的本地长期记忆系
 
 ---
 
-## 1. 本地架构（1.0.0-beta.2）
+## 1. 本地架构（1.0.0-beta.3）
 
 - **三类存储空间**：
   - `main`：长期正式记忆（Tier 0 权威源 `memory/verified/`、`memory/candidate/`、`memory/archive/`、`memory/snapshots/`、`memory/manifest.json`）及 Tier 1 设备账本 `memory/ledger/`；
@@ -72,7 +72,7 @@ YM-memory 是独立于具体大语言模型与 AI 平台的本地长期记忆系
 
 - **分流与分类（`Triage v3` + `classification`）**：确定性降噪分流（用户指令永远旁路放行）+ 多标签识别 `zones[]`、`targetProjectIds[]`、`domainHints[]`、`needsPrelearning` 与 `valueSignal`。
 - **预学习（`prelearning`）**：写入 `pre:<runId>` 沙盒建立复杂历史整体认识，不直接修改正式库。
-- **正式学习（`formal_learning`）**：会话静默收口（45 分钟 / 15 轮）+ 交错感知切块（8 轮 / 16,000 tokens）+ 0-RTT 内联预投递；未确认提议写入 `stage_draft`（30 天 TTL），长文更新默认走 `patch_revise` 并通过反破坏与 `FactVerifier` 门禁。仅触及 `user_maintained` 保护记忆或重大修改时移交最终学习。
+- **正式学习（`formal_learning`）**：会话静默收口（45 分钟 / 15 轮）+ 交错感知切块（8 轮 / 16,000 tokens）+ 0-RTT 内联预投递 + Idle-TTL 冷段与跨模型 0-LLM 预切段；未确认提议写入 `stage_draft`（30 天 TTL），长文更新默认走 `patch_revise` 并通过反破坏与 `FactVerifier` 门禁。仅触及 `user_maintained` 保护记忆或重大修改时移交最终学习。
 - **最终学习（`final_learning`）**：统一承担跨期归纳、整体精炼、重大修改裁决与受保护记忆审查；支持通过 `ym_final_learning_pack` 导出含服务端清单与权限校验的任务包并结算回填。
 
 ```powershell

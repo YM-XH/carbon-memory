@@ -8,7 +8,11 @@ import { buildLearnerToolSchemas } from '../contracts/schemas.mjs';
 import { EXPERIENCE_OUTCOMES, RELATION_SPECS, RELATION_TYPES } from '../domain/types.mjs';
 import { WorkHandlers } from '../mcp/work-handlers.mjs';
 import { ProviderError, resolveStageModelConfig } from './providers.mjs';
-import { stripPriorTurnReasoningContent } from './session-pec.mjs';
+import {
+  buildSessionModelKey,
+  evaluateSessionCachePreRollover,
+  stripPriorTurnReasoningContent,
+} from './session-pec.mjs';
 import { buildFrozenLearnerPrefix, buildLearnerSystemPrompt, buildLearnerUnitUserPrompt, hasCurrentLearnerPrefixVersion } from './learner-prompts.mjs';
 import {
   buildDomainKnowledgeOutline,
@@ -1121,6 +1125,25 @@ function executeLearnerReadTool({
   };
 }
 
+function resolveSegmentLastActivityAt(stateDb, sess, seg, accessState) {
+  const fromAccess = Number(accessState?.lastLlmAt);
+  if (Number.isFinite(fromAccess) && fromAccess > 0) return fromAccess;
+  if (stateDb && sess?.conv_id && seg?.seg_id) {
+    try {
+      const row = stateDb
+        .prepare('SELECT MAX(updated_at) AS ts FROM learning_units WHERE conv_id = ? AND seg_id = ? AND settled = 1')
+        .get(sess.conv_id, seg.seg_id);
+      const fromUnit = Number(row?.ts);
+      if (Number.isFinite(fromUnit) && fromUnit > 0) return fromUnit;
+    } catch {}
+  }
+  const fromSess = Number(sess?.updated_at);
+  if (Number.isFinite(fromSess) && fromSess > 0) return fromSess;
+  const fromSeg = Number(seg?.created_at);
+  if (Number.isFinite(fromSeg) && fromSeg > 0) return fromSeg;
+  return null;
+}
+
 // Live LLM Tool-Calling Loop adapted for DeepSeek-V4.1-Flash-1214 (Eval §4 P0-4):
 // 1. Native parallel tool_calls execution with per-call token budget splitting
 // 2. Rejects mixed submit_learning_result + read tools while answering EVERY tool_call_id (0 HTTP 400s)
@@ -1165,6 +1188,10 @@ export async function executeLearnerUnitLoop({
   const profileCap = stageCfg.profileMaxOutputTokens;
   const tools = buildLearnerToolSchemas(profile.provider, { mode });
 
+  const loopWallStart = Date.now();
+  const currentModelKey = buildSessionModelKey(profile);
+  const effectiveNow = () => (Number.isFinite(now) ? now + Math.max(0, Date.now() - loopWallStart) : Date.now());
+
   // Build initial conversation messages with byte-0 frozen prefix & append-only active segment turns
   // (NEVER head-drop committed turns inside an active segment — segment bounds are governed by Dynamic EOQ PEC switch!)
   // R1: For explicit restricted profiles, NEVER reuse a cached frozen prefix / prior turns / PEC summary that differs from the profile-filtered prefix!
@@ -1176,9 +1203,10 @@ export async function executeLearnerUnitLoop({
   let frozenPrefixMessages = null;
   let cognitionInFrozenPrefix = false;
   let domainOutlineInFrozenPrefix = false;
+  let preRolloverInfo = null;
   if (sessionManager && convId && unit.includeMemoryContext) {
-    const sess = stateDb.prepare('SELECT active_seg_id, access_state_json FROM learning_sessions WHERE conv_id = ?').get(convId);
-    const seg = sess ? stateDb.prepare('SELECT seg_id, frozen_prefix_json, pec_summary_json, committed_turns_json FROM conversation_segments WHERE seg_id = ?').get(sess.active_seg_id) : null;
+    const sess = stateDb.prepare('SELECT conv_id, active_seg_id, access_state_json, updated_at FROM learning_sessions WHERE conv_id = ?').get(convId);
+    const seg = sess ? stateDb.prepare('SELECT seg_id, frozen_prefix_json, pec_summary_json, committed_turns_json, created_at FROM conversation_segments WHERE seg_id = ?').get(sess.active_seg_id) : null;
     if (seg) {
       let accessState = {};
       try { accessState = JSON.parse(sess.access_state_json || '{}') ?? {}; } catch {}
@@ -1193,6 +1221,51 @@ export async function executeLearnerUnitLoop({
       const hasStoredTurns = storedTurns.length > 0;
       const candidatePrefix = buildFrozenLearnerPrefix({ mode, includeMemoryContext: true, indexDb, profile, policy });
 
+      const tryCachePreRollover = () => {
+        if (!hasStoredTurns || typeof sessionManager.rolloverSegmentForCacheInvalidation !== 'function') return false;
+        const lastActivityAt = resolveSegmentLastActivityAt(stateDb, sess, seg, accessState);
+        const preEval = evaluateSessionCachePreRollover({
+          storedTurns,
+          storedTurnsRaw: seg.committed_turns_json,
+          storedModelKey: accessState.lastModelKey ?? null,
+          currentModelKey,
+          lastActivityAt,
+          profile,
+          policy,
+          now,
+        });
+        if (!preEval.shouldRollover) return false;
+        const rollRes = sessionManager.rolloverSegmentForCacheInvalidation({
+          convId,
+          reason: preEval.reason,
+          modelKey: currentModelKey,
+          accessScopeHash: !storedScope ? profileAccessHash : null,
+          indexDb,
+          now,
+        });
+        if (rollRes?.action !== 'cache_pre_rolled_over') return false;
+        pecSummary = rollRes.pecSummary ?? null;
+        priorTurns = [];
+        if (rollRes.segId && rollRes.segId !== unit.segId) {
+          unit.segId = rollRes.segId;
+          try {
+            stateDb.prepare('UPDATE learning_units SET seg_id = ? WHERE unit_id = ?').run(rollRes.segId, unit.unitId);
+          } catch {}
+        }
+        preRolloverInfo = {
+          reason: preEval.reason,
+          fromSegId: rollRes.fromSegId,
+          toSegId: rollRes.toSegId,
+          droppedTurnsCount: rollRes.droppedTurnsCount,
+          droppedTurnsTokens: rollRes.droppedTurnsTokens,
+          idleMs: preEval.idleMs,
+          ttlMs: preEval.ttlMs,
+          previousModelKey: preEval.previousModelKey,
+          currentModelKey: preEval.currentModelKey,
+        };
+        return true;
+      };
+
       if (isRestrictedProfile && (hasStoredPrefix || hasStoredTurns) && storedScope !== profileAccessHash) {
         // Incompatible permission view: do NOT leak prior turns / PEC summary or mutate the stored segment!
         accessScopeMismatch = true;
@@ -1202,16 +1275,19 @@ export async function executeLearnerUnitLoop({
       } else if (!hasStoredPrefix) {
         frozenPrefixMessages = sessionManager.ensureSegmentFrozenPrefix(seg.seg_id, candidatePrefix);
         sessionManager.stampSessionPrefixAccessHash?.(convId, profileAccessHash, { now });
-        if (seg.pec_summary_json) {
-          try { pecSummary = JSON.parse(seg.pec_summary_json); } catch {}
+        if (!tryCachePreRollover()) {
+          if (seg.pec_summary_json) {
+            try { pecSummary = JSON.parse(seg.pec_summary_json); } catch {}
+          }
+          priorTurns = stripPriorTurnReasoningContent(storedTurns);
         }
-        priorTurns = stripPriorTurnReasoningContent(storedTurns);
       } else if (!hasCurrentLearnerPrefixVersion(storedPrefix)) {
         // P1-1: Existing segment holds an outdated frozen protocol prefix -> upgrade segment cleanly while preserving history!
         const upRes = sessionManager.rolloverSegmentForPrefixUpgrade({
           convId,
           newFrozenPrefix: candidatePrefix,
           accessScopeHash: profileAccessHash,
+          modelKey: currentModelKey,
           indexDb,
           now,
         });
@@ -1224,15 +1300,28 @@ export async function executeLearnerUnitLoop({
             stateDb.prepare('UPDATE learning_units SET seg_id = ? WHERE unit_id = ?').run(upRes.segId, unit.unitId);
           } catch {}
         }
+        if (upRes?.action === 'prefix_upgraded_segment') {
+          preRolloverInfo = {
+            reason: 'prefix_upgrade',
+            fromSegId: seg.seg_id,
+            toSegId: upRes?.segId ?? seg.seg_id,
+            droppedTurnsCount: storedTurns.length,
+            droppedTurnsTokens: estimateTokens(seg.committed_turns_json || '[]'),
+            previousModelKey: accessState.lastModelKey ?? null,
+            currentModelKey,
+          };
+        }
       } else {
         frozenPrefixMessages = storedPrefix;
         if (!storedScope) {
           sessionManager.stampSessionPrefixAccessHash?.(convId, profileAccessHash, { now });
         }
-        if (seg.pec_summary_json) {
-          try { pecSummary = JSON.parse(seg.pec_summary_json); } catch {}
+        if (!tryCachePreRollover()) {
+          if (seg.pec_summary_json) {
+            try { pecSummary = JSON.parse(seg.pec_summary_json); } catch {}
+          }
+          priorTurns = stripPriorTurnReasoningContent(storedTurns);
         }
-        priorTurns = stripPriorTurnReasoningContent(storedTurns);
       }
       cognitionInFrozenPrefix = frozenPrefixMessages.some(
         (m) => typeof m?.content === 'string' && m.content.includes('冻结领域与项目图谱快照'),
@@ -1260,6 +1349,7 @@ export async function executeLearnerUnitLoop({
     totalToolTurns: 0,
     parallelToolTurns: 0,
     validationErrors: 0,
+    preRollover: preRolloverInfo,
   };
 
   const targetMaterials = collectTargetAccessMaterials(unit, { policy });
@@ -1806,8 +1896,9 @@ export async function executeLearnerUnitLoop({
       // Persist committed turns into continuous Dynamic-EOQ PEC/APEC session & Brotli audit archive
       let compressionResult = null;
       if (sessionManager && convId && !accessScopeMismatch) {
+        const commitNow = effectiveNow();
         const unitTurns = messages.slice(unitTurnStartIdx);
-        sessionManager.appendCommittedTurns(convId, unitTurns, { now: Date.now() });
+        sessionManager.appendCommittedTurns(convId, unitTurns, { now: commitNow, modelKey: currentModelKey });
         const committedAnchors = (committedResult.committed ?? []).map((c) => ({
           id: c.id,
           action: c.action,
@@ -1833,7 +1924,7 @@ export async function executeLearnerUnitLoop({
           counterexampleRefs,
           committedEntries: committedAnchors,
           deferredGaps: deferredGapAnchors,
-          now: Date.now(),
+          now: commitNow,
         });
         sessionManager.compactAndArchiveUnit(unit.unitId, {
           convId,

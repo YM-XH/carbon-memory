@@ -158,6 +158,14 @@
     "peerSelectionBudgetTokens": 1200,
     "apecTriggerRatio": 0.55,
     "pecTriggerRatio": 0.79,
+    "sessionIdleRolloverMinTurnsTokens": 4000,
+    "providerCacheTtlMs": {
+      "gemini": 300000,
+      "anthropic": 300000,
+      "openai": 600000,
+      "deepseek": 900000,
+      "default": 600000
+    },
     "maxRepeatedFailFingerprint": 3,
     "stallTurnLimit": 2,
     "maxValidationErrors": 3,

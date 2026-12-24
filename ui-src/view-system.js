@@ -1792,7 +1792,7 @@
             type: 'button', className: 'ym-tab' + (STATE.usagePeriod === k ? ' is-active' : ''),
             onClick: () => { STATE.usagePeriod = k; STATE.usageSelectedDay = null; if (g.ymLoadUsage) g.ymLoadUsage(); }, textContent: lbl,
           }))),
-          el('span', { className: 'ym-mono ym-muted', textContent: 'v' + ((STATE.snapshot && STATE.snapshot.system && STATE.snapshot.system.version) || '1.0.0-beta.2') + ' · dashboard-v5' }),
+          el('span', { className: 'ym-mono ym-muted', textContent: 'v' + ((STATE.snapshot && STATE.snapshot.system && STATE.snapshot.system.version) || '1.0.0-beta.3') + ' · dashboard-v5' }),
         ]),
         el('div', { className: 'ym-grid-3' }, [
           el('div', { className: 'ym-grid-2' }, [
@@ -1899,7 +1899,7 @@
             el('div', { className: 'ym-between' }, [
               el('div', { className: 'ym-row' }, [
                 el('h3', { className: 'ym-h3', textContent: '插件版本检测与自动更新' }),
-                badge('当前 v' + (upd.currentVersion || '1.0.0-beta.2'), 'info'),
+                badge('当前 v' + (upd.currentVersion || '1.0.0-beta.3'), 'info'),
                 upd.hasUpdate ? badge('新版 v' + upd.latestVersion, 'warn') : (upd.latestVersion ? badge('已是最新', 'ok') : null),
               ]),
               badge(modeLabel, upd.canAutoUpdate ? 'ok' : ''),
