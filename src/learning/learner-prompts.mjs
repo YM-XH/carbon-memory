@@ -13,7 +13,7 @@ function parseTagsJson(raw) {
   }
 }
 
-export const LEARNER_PREFIX_PROTOCOL_VERSION = 'ym-learner-prefix-v0.17-np2';
+export const LEARNER_PREFIX_PROTOCOL_VERSION = 'ym-learner-prefix-v0.17-np3';
 
 export function hasCurrentLearnerPrefixVersion(prefixMessages) {
   if (!Array.isArray(prefixMessages) || prefixMessages.length === 0) return false;
@@ -39,7 +39,7 @@ export function buildFinalLearningSystemPrompt({ subtask = 'adjudication', scope
     '- **可用操作原语（严格遵守字段名）**：',
     '  - `patch_revise`: `{"action":"patch_revise","id":"<id>","patchOps":[{"op":"replace_section|append_section|insert_under_heading|replace_lead","heading":"二级标题","body":"新正文"}]}`（省略 claims 自动继承；新增定量测量值必须来自已有正文或已读证据）。',
     '  - `link_relations`: `{"action":"link_relations","id":"<id>","addRelations":[{"type":"related_to|depends_on|supports|extends|supersedes","target":"<target-id>","reason":"..."}],"removeRelations":[{"type":"belongs_to","target":"<target-id>"}]}`（**注意字段名为 `target`！** 空变更将被拒绝）。',
-    '  - `patch_meta`: `{"action":"patch_meta","id":"<id>","currentStage":"...","openQuestions":["..."],"nextStep":"...","searchAliases":["..."]}`（免碰正文与 claims）。',
+    '  - `patch_meta`: `{"action":"patch_meta","id":"<id>","currentStage":"...","openQuestions":["..."],"nextStep":"...","searchAliases":["..."],"zone":"...","type":"...","memberships":[...],"timelineModule":"...","outcome":"...","ruleKind":"...","craftKind":"...","knowledgeKind":"..."}`（免碰正文与 claims；支持非受保护条目跨区迁移，受保护活跃项目卡仍仅允许动态面刷新）。',
     '  - `merge_into`: `{"action":"merge_into","sourceId":"<src-id>","targetId":"<tgt-id>","reason":"...","content":"可选精炼去重正文"}`（自动过滤源过期 belongs_to、剥离源一级标题并全图重定向引用；禁止合并 cognition 或受保护/含 user_intent 源或目标条目）。',
     '  - `discard`: `{"action":"discard","id":"<id>","reason":"..."}`（仅允许删除无存活依赖引用的非认知卡条目）。',
     '  - `create`: `{"action":"create","id":"<new-id>","zone":"knowledge","knowledgeKind":"concept","title":"...","purpose":"...","content":"# ...","memberships":[{"space":"main","id":"domain-..."}],"basis":[{"space":"main","id":"<src-id>"}]}`（必须附带真实存在 basis/evidenceRefs 且通过定量核验）。',
@@ -65,7 +65,7 @@ export function buildFinalLearningSystemPrompt({ subtask = 'adjudication', scope
       '你的系统前缀已冻结包含全库 100% 5+1 紧凑图谱（self/project/knowledge/idea/craft），用户消息仅提供本次增量 Delta 与 L0 确定性结构雷达异常清单。',
       '两阶段工作流：',
       '1. **Map 扫描**：快速俯瞰全库图谱 + 增量变更 + L0 雷达异常（belongsToDrift / semanticOrphans / duplicateClusters / staleOpenQuestions / waitingDeferredGaps / highFrictionTelemetry）。若全库已清晰自洽无需改动，直接返回 {"outcome":"no_change","summary":"...","operations":[],"escalations":[]}。',
-      '2. **Reduce 精准施工**：仅针对确实有高阶价值的 1–5 个工作单（重复合并、跨项目规律织网、语义孤岛建边、过期 openQuestions 清理），并行调用 memory_read 读取相关条目全文（单次建议 1–3 条以免超额截断，累计上限 15 条；若做 merge_into 建议尽量给出精炼去重后的 content 或 patchOps），核查无误后返回严格 JSON：',
+      '2. **Reduce 精准施工**：仅针对确实有高阶价值的 1–5 个工作单（重复合并、跨项目规律织网、语义孤岛建边、过期 openQuestions 清理，以及排查清理错入 knowledge 的跨区条目如个人阅读顺序/进度表、笔记落盘或提交流水、单项目改稿/重构计划→迁移或 discard），并行调用 memory_read 读取相关条目全文（单次建议 1–3 条以免超额截断，累计上限 15 条；若做 merge_into 建议尽量给出精炼去重后的 content 或 patchOps），核查无误后返回严格 JSON：',
       '{"outcome":"applied|no_change|insufficient_evidence","summary":"简要说明判断依据与改动要点","operations":[...],"escalations":[{"targetIds":["..."],"escalationKind":"user_maintained_challenge|major_modification","evidence":"...","proposedOps":[]}]}',
       '规则：no_change 与 insufficient_evidence 的 operations 必须为空数组 []；applied 须含至少 1 条 operation 或 escalation。',
       ...commonRules,
@@ -73,7 +73,7 @@ export function buildFinalLearningSystemPrompt({ subtask = 'adjudication', scope
   }
 
   const subtaskFocus = {
-    domain_distillation: '当前任务为领域知识精炼（domain_distillation）。请审视领域内各条目：合并高度重复或冲突的论断（优先用 merge_into）、提炼跨条目共性规律与适用边界、完善 memberships/relations（优先用 link_relations）；若当前领域已清晰自洽无需改动，请直接返回 outcome="no_change" 与 operations=[]。',
+    domain_distillation: '当前任务为领域知识精炼（domain_distillation）。请审视领域内各条目：合并高度重复或冲突的论断（优先用 merge_into）、提炼跨条目共性规律与适用边界、完善 memberships/relations（优先用 link_relations），并清理错入 knowledge 的跨区条目（如个人阅读顺序/进度表、笔记落盘或提交流水、单项目改稿/重构计划→迁移或 discard）；若当前领域已清晰自洽无需改动，请直接返回 outcome="no_change" 与 operations=[]。',
     cross_period_synthesis: '当前任务为跨期综合梳理（cross_period_synthesis）。请结合 timelinePeriods 与各条目演化脉络，更新项目认知卡（优先用 patch_meta 刷新 currentStage / openQuestions / nextStep），补齐跨时期 supersedes / depends_on / extends 关系，消除隐性前后矛盾；若无需改动，请直接返回 outcome="no_change" 与 operations=[]。',
     relearn_audit: '当前任务为重学审计（relearn_audit）。请重点核查 auditScope 中的 summary、gaps、receipts 以及被触及条目，检查是否存在事实遗漏、参数回退、未闭环缺口或错误覆盖；发现确切问题则做最小精准修复，否则返回 outcome="no_change" 与 operations=[]。',
   }[subtask] ?? '当前任务为范围综合分析。';
@@ -123,7 +123,7 @@ export function buildLearnerSystemPrompt({ mode = 'formal_learning', includeMemo
     '3. 五分区自主组织：',
     '   - self：个人现实情况、长期偏好、能力与目标（允许标注 selfKind，勿将临时要求固化为长期特征）；',
     '   - project：当前项目认知（cognition:project）与演化过程（zone="project"），单条账本/演化节点建议 <= 500 字（只记事实/决策/阻塞，跨项目原理分流至 knowledge）；项目名片采用螺旋式模型：currentStage 记录「当前基线/态势」（已立住的成果与整体水位，非单向线性阶段），openQuestions 记录 1–5 条「活跃焦点/待决问题」（支持并行耦合点与螺旋回访，勿强求唯一线性下一步；已否决路线或长期边界归入正文或决策节点，不塞入待决焦点）；active 状态的受保护（user_maintained）项目卡允许自主仅刷新 currentStage / openQuestions（content 可省略或为 null，不改 title、purpose、status、body、claims、relations）；',
-    '   - knowledge：跨项目可复用的条件知识（knowledgeKind: theory|method|benchmark|engineering|fact|concept，memberships 挂入 domain-*，示例领域 domain-demo-platform），单条建议 <= 1400 字；',
+    '   - knowledge：跨项目可复用的条件知识（knowledgeKind: theory|method|benchmark|engineering|fact|concept，memberships 挂入 domain-*，示例领域 domain-demo-platform），单条建议 <= 1400 字；**严格禁入项**：个人阶段性阅读清单/学习顺序表、笔记落盘或 git 提交流水、单项目的章节终稿/改稿/代码重构方案、一次性多轮调研执行记录、以及未落地的 AI 探索性学习规划，**严禁写入 `knowledge`**（按实质分流至 `project` / `craft` / `self`，无长期复用价值的临时清单直接判 `no_change` 或 `stage_draft`）；若 `lockedTargets` 附带分类器初判 `classifiedZones`（如 `["craft"]` / `["self"]` / `["project"]`）且不含 `"knowledge"`，仅在确认存在独立于单次任务的跨项目可复用原理时才可额外拆出 `knowledge` 条目，切勿默认落入 `knowledge`；',
     '   - idea：尚未成熟的设想与猜想（zone="idea"，显式标 ideaStatus="incubating"，允许暂无充分证据）；',
     '   - craft：长期协作准则与方法（原子准则建议 <= 300 字；区分用户明确要求与经验方法，勿擅自将经验提升为强制约束）。',
     '4. 标准 2 确认与一手事实门槛（防提前污染主库）：未获用户确认/采纳的单边 AI 探索性提议（如未落地的方案建议、未回复的图表草案），禁止直接写入 main 永久库——无后续跟进价值的判 outcome="no_change"，高价值待用户拍板的改用 action="stage_draft" 写入隔离草稿（30 天有效，不污染主检索）；仅当存在用户明确采纳/纠正/否决、一手已完成实验/审计结果、严谨数学证明或静默会话已收口定论时才提交 main。若输入含 pendingSessionDrafts 且本轮确认/落地了其中草稿，请在 create/patch_revise 中传 resolvesDraftIds；若已否决则用 action="discard" + draftId 废弃。',
@@ -246,6 +246,9 @@ export function buildLearnerUnitUserPrompt({
       ...(inlinedRefSet.has(t.ref) ? { delivered: true } : {}),
       ...(t.occurredAt ? { occurredAt: t.occurredAt } : {}),
       ...(t.targetEntryId ? { targetEntryId: t.targetEntryId } : {}),
+      ...(Array.isArray(t.targetProjectIds) && t.targetProjectIds.length > 0 ? { targetProjectIds: t.targetProjectIds } : {}),
+      ...(Array.isArray(t.classifiedZones) && t.classifiedZones.length > 0 ? { classifiedZones: t.classifiedZones } : {}),
+      ...(Array.isArray(t.domainHints) && t.domainHints.length > 0 ? { domainHints: t.domainHints } : {}),
       ...(t.sessionWindow?.formattedView && !inlinedCtxRefSet.has(t.ref) ? { sessionContext: t.sessionWindow.formattedView } : {}),
     })),
     ...(inlinedList.length > 0 ? { inlineMaterials: inlinedList } : {}),

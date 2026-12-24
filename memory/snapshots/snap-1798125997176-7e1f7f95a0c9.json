@@ -1,10 +1,10 @@
 {
   "schema": "ym-snapshot-v1",
-  "snapshotId": "snap-1798118517456-be8171dabde2",
+  "snapshotId": "snap-1798125997176-7e1f7f95a0c9",
   "parentSnapshotIds": [
     "init"
   ],
-  "commitId": "commit-1798118517456-6567785d2a07",
+  "commitId": "commit-1798125997176-95265048f1e3",
   "requestId": "starter-init",
   "deviceId": "starter",
   "writerEpoch": 1,
@@ -22,5 +22,5 @@
       "ym-memory-learner": "df899365caff109b57430e7176b49eb202724b55cfe9592342af28bbf2689f04"
     }
   },
-  "createdAt": "2026-12-24T13:21:57.456Z"
+  "createdAt": "2026-12-24T15:26:37.176Z"
 }

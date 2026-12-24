@@ -477,7 +477,12 @@ export async function startMcpServer({
             protocolVersion: MCP_PROTOCOL_VERSION,
             capabilities: {
               tools: { listChanged: false },
-              resources: { subscribe: true, listChanged: true },
+              ...(mode === 'settings-only'
+                ? { experimental: { 'openai/settings': {
+                    readTool: 'ym_plugin_settings_read',
+                    updateTool: 'ym_plugin_settings_update',
+                  } } }
+                : { resources: { subscribe: true, listChanged: true } }),
             },
             serverInfo: {
               name: 'ym-memory',
@@ -499,11 +504,21 @@ export async function startMcpServer({
         return;
       }
 
+      if (method === 'resources/templates/list') {
+        send({ id, result: { resourceTemplates: [] } });
+        return;
+      }
+
       if (method === 'resources/list') {
         const resources = mode === 'settings-only'
           ? []
           : [{ uri: DASHBOARD_URI, name: 'YM-memory Dashboard', title: 'YM-memory 管理面板', mimeType: DASHBOARD_MIME }];
         send({ id, result: { resources } });
+        return;
+      }
+
+      if (mode === 'settings-only' && method.startsWith('resources/')) {
+        send({ id, error: { code: -32601, message: 'Settings server has no dashboard resources' } });
         return;
       }
 
@@ -656,7 +671,7 @@ export async function startMcpServer({
               );
               const uiChangedPulse = Boolean(
                 buildInfo.diskUiBuildId &&
-                bridge.uiBuildId &&
+                bridge?.uiBuildId &&
                 buildInfo.diskUiBuildId !== bridge.uiBuildId &&
                 buildInfo.diskUiBuildId !== lastAutoReloadedBuildId,
               );

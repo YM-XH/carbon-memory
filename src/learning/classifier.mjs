@@ -132,7 +132,7 @@ export function buildClassifierSystemPrompt({ activeProjects = [], activeDomains
     '2. zones（多标签数组，允许同时标多个实质分区）：',
     '   - self：个人现实处境、长期偏好、能力与发展目标；',
     '   - project：具体项目的发展节点（理论/算法/实验/论文/架构/工程进展）；尚未列入列表的新课题仍标 "project"，targetProjectIds=[]、valueSignal="high"；',
-    '   - knowledge：跨项目可复用的条件知识（理论、方法、实验边界、工程经验、事实、概念）；',
+    '   - knowledge：跨项目可复用的条件知识（理论、方法、实验边界、工程经验、事实、概念；不含个人阶段阅读顺序/学习进度表、笔记落盘流水、单项目改稿或代码重构计划等过程记录）；',
     '   - idea：未验证的设想、猜想与待孵化方向；',
     '   - craft：长期协作准则、工作原则与可执行技能；',
     '   - noise：仅当明确为纯噪声/无决策价值的一次性日志时单独返回 ["noise"]，严禁与任何实质分区混用。',
@@ -448,8 +448,10 @@ export async function classifyCorpusBatch({
               zones = [item.zone === 'cold' ? 'noise' : item.zone];
             } else if (item.valueLevel === 'cold_archive' || item.valueSignal === 'low_noise') {
               zones = ['noise'];
-            } else {
+            } else if ((typeof item.categoryId === 'string' && item.categoryId.trim()) || (typeof item.category === 'string' && item.category.trim())) {
               zones = ['knowledge'];
+            } else {
+              zones = [];
             }
 
             // Strict validation: `noise` MUST NOT coexist with substantive zones!

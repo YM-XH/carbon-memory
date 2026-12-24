@@ -30,7 +30,7 @@ export function checkOrphanedBasisOnDiscard(indexDb, targetId, { batchDiscardIds
     }
   }
   for (const e of edges) {
-    if (e.from_id === targetId || batchDiscardIds.has(e.from_id)) continue;
+    if (e.from_id === targetId || batchDiscardIds.has(e.from_id) || e.rel_type === 'supersedes') continue;
     if (!dependents.some((d) => d.id === e.from_id && d.kind === `relation:${e.rel_type}`)) {
       dependents.push({ id: e.from_id, kind: `relation:${e.rel_type}` });
     }

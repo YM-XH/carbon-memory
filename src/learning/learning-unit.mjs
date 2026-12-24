@@ -1029,6 +1029,65 @@ export class LearningUnitRunner {
         deliveredLevel: 'located',
         bodyTotal: totalCp,
       });
+      const substantiveZones = new Set(['self', 'project', 'knowledge', 'idea', 'craft']);
+      let targetZone = typeof t.targetZone === 'string' && t.targetZone.trim() ? t.targetZone.trim() : null;
+      let classifiedZones = Array.isArray(t.classifiedZones)
+        ? t.classifiedZones.map((z) => String(z ?? '').trim()).filter((z) => substantiveZones.has(z))
+        : [];
+      let domainHints = Array.isArray(t.domainHints)
+        ? t.domainHints.map((d) => String(d ?? '').trim()).filter(Boolean)
+        : [];
+      let targetProjectIds = Array.isArray(t.targetProjectIds)
+        ? t.targetProjectIds.map((p) => String(p ?? '').trim()).filter((p) => p && p !== 'unassigned')
+        : [];
+      if (
+        (t.space ?? 'corpus') === 'corpus' &&
+        t.id &&
+        this.stateDb &&
+        ((classifiedZones.length === 0 && !targetZone) || domainHints.length === 0 || targetProjectIds.length === 0)
+      ) {
+        try {
+          const pRow = this.stateDb
+            .prepare('SELECT target_zone, zones_json, domain_hints_json, target_project_ids_json FROM corpus_progress WHERE corpus_id = ?')
+            .get(t.id);
+          if (pRow) {
+            if (!targetZone && typeof pRow.target_zone === 'string' && pRow.target_zone.trim()) {
+              targetZone = pRow.target_zone.trim();
+            }
+            if (classifiedZones.length === 0) {
+              let parsedZones = [];
+              try { parsedZones = JSON.parse(pRow.zones_json || '[]'); } catch {}
+              if (Array.isArray(parsedZones) && parsedZones.length > 0) {
+                classifiedZones = parsedZones
+                  .map((z) => String(z ?? '').trim())
+                  .filter((z) => substantiveZones.has(z));
+              }
+            }
+            if (domainHints.length === 0) {
+              let parsedHints = [];
+              try { parsedHints = JSON.parse(pRow.domain_hints_json || '[]'); } catch {}
+              if (Array.isArray(parsedHints)) {
+                domainHints = parsedHints.map((d) => String(d ?? '').trim()).filter(Boolean);
+              }
+            }
+            if (targetProjectIds.length === 0) {
+              let parsedProjIds = [];
+              try { parsedProjIds = JSON.parse(pRow.target_project_ids_json || '[]'); } catch {}
+              if (Array.isArray(parsedProjIds)) {
+                targetProjectIds = parsedProjIds
+                  .map((p) => String(p ?? '').trim())
+                  .filter((p) => p && p !== 'unassigned');
+              }
+            }
+          }
+        } catch {}
+      }
+      if (classifiedZones.length === 0 && targetZone && substantiveZones.has(targetZone)) {
+        classifiedZones = [targetZone];
+      }
+      classifiedZones = [...new Set(classifiedZones)];
+      domainHints = [...new Set(domainHints)];
+      targetProjectIds = [...new Set(targetProjectIds)];
       return {
         ref,
         space: t.space ?? 'corpus',
@@ -1037,7 +1096,11 @@ export class LearningUnitRunner {
         totalCp,
         projectKey: t.projectKey ?? null,
         targetProjectId: t.targetProjectId ?? null,
+        targetProjectIds,
         targetEntryId: t.targetEntryId ?? null,
+        targetZone,
+        classifiedZones,
+        domainHints,
         occurredAt: t.occurredAt ?? null,
         privacy: t.privacy ?? null,
         sensitivity: t.sensitivity ?? null,
@@ -1062,7 +1125,11 @@ export class LearningUnitRunner {
       const pKeys = new Set();
       let hasUnmappedCorpus = false;
       for (const t of boundTargets) {
-        const direct = [t.targetProjectId, t.projectKey].filter((k) => k && k !== 'unassigned');
+        const direct = [
+          t.targetProjectId,
+          ...(Array.isArray(t.targetProjectIds) ? t.targetProjectIds : []),
+          t.projectKey,
+        ].filter((k) => k && k !== 'unassigned');
         if (direct.length > 0) {
           for (const d of direct) pKeys.add(d);
         } else if (t.space === 'corpus') {

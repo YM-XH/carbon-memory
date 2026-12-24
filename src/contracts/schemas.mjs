@@ -808,7 +808,16 @@ export function listToolsForMcpMode(mode = 'default') {
   if (mode === 'settings-only') return [...SETTINGS_ONLY_TOOLS];
   if (mode === 'dashboard-only') {
     const openDash = CORE_WORK_TOOL_SCHEMAS.find((t) => t.name === 'ym_open_dashboard');
-    return [openDash, ...DASHBOARD_APP_TOOLS];
+    // Codex plugin detail uses a settings entrypoint. The main server owns global/thread.
+    const panel = {
+      ...openDash,
+      title: '管理面板',
+      _meta: {
+        ui: { resourceUri: DASHBOARD_URI, visibility: ['app'] },
+        'openai/ui': { entrypoints: [{ type: 'settings' }] },
+      },
+    };
+    return [panel, ...DASHBOARD_APP_TOOLS.filter((tool) => !SETTINGS_ONLY_TOOLS.includes(tool))];
   }
   return [...CORE_WORK_TOOL_SCHEMAS, ...DASHBOARD_APP_TOOLS];
 }

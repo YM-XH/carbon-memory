@@ -55,7 +55,7 @@ export function inferDefaultZone({ form, cognitionKind, memType, id = '', member
   if (form === 'skill' || memType === 'rule') return 'craft';
   if (typeof timelineModule === 'string' && timelineModule.trim().length > 0) return 'project';
   if (/-timeline-\d{6,8}/i.test(String(id || ''))) return 'project';
-  if (Array.isArray(memberships) && memberships.length > 0 && memType === 'experience') return 'project';
+  if (memType === 'experience') return 'project';
   if (
     Array.isArray(memberships) &&
     memberships.some((m) => {
