@@ -2,7 +2,7 @@ import { renderCanonicalMarkdown } from '../../domain/markdown.mjs';
 import { normalizeSingleTrackMeta } from '../../domain/types.mjs';
 import { normalizeEvidenceRef, parseJson } from './constants.mjs';
 import { loadCanonicalEntryForUpdate } from './premises.mjs';
-import { applyRedirectMetadata, dedupBasis, dedupRelations, rewriteDocReferences } from './range-helpers.mjs';
+import { applyRedirectMetadata, dedupBasis, dedupRelations, hasExactSpanRef, rewriteDocReferences } from './range-helpers.mjs';
 
 // Unified transitive redirect resolution & 2-pass single-write rendering for range-task batches.
 export function resolveAndRenderRangeBatch({
@@ -27,6 +27,13 @@ export function resolveAndRenderRangeBatch({
     }
     if (cur && cur !== srcId) redirectMap.set(srcId, cur);
   }
+  const sourceOrigVersions = new Map();
+  for (const [srcId, delInfo] of deletedEntries.entries()) {
+    const origVer = delInfo?.expectedVersions?.[srcId]
+      ?? loadCanonicalEntryForUpdate({ root, indexDb, id: srcId, host, runtimeDir })?.row?.version
+      ?? null;
+    if (origVer) sourceOrigVersions.set(srcId, origVer);
+  }
   const finalTargets = new Set(redirectMap.values());
   const targetFinalVersions = new Map();
   const renderedPending = new Map();
@@ -44,6 +51,7 @@ export function resolveAndRenderRangeBatch({
         claims: doc.claims,
         redirectMap,
         targetFinalVersions: emptyTargetVersions,
+        sourceOrigVersions,
         deferTargetVersion: true,
         finalTargets,
       });
@@ -65,13 +73,13 @@ export function resolveAndRenderRangeBatch({
       const deps = new Set();
       if (doc) {
         for (const b of Array.isArray(doc.meta?.basis) ? doc.meta.basis : []) {
-          if (b && typeof b === 'object' && (b.space || 'main') === 'main' && b.id && b.id !== tid && finalTargets.has(b.id)) {
+          if (b && typeof b === 'object' && (b.space || 'main') === 'main' && b.id && b.id !== tid && finalTargets.has(b.id) && !hasExactSpanRef(b)) {
             deps.add(b.id);
           }
         }
         for (const c of Array.isArray(doc.claims) ? doc.claims : []) {
           for (const ref of Array.isArray(c?.evidenceRefs) ? c.evidenceRefs : []) {
-            if (ref && typeof ref === 'object' && ref.space === 'main' && ref.id && ref.id !== tid && finalTargets.has(ref.id)) {
+            if (ref && typeof ref === 'object' && ref.space === 'main' && ref.id && ref.id !== tid && finalTargets.has(ref.id) && !hasExactSpanRef(ref)) {
               deps.add(ref.id);
             }
           }
@@ -117,7 +125,7 @@ export function resolveAndRenderRangeBatch({
       if (!doc) continue;
       let versionChanged = false;
       const nextBasis = (Array.isArray(doc.meta?.basis) ? doc.meta.basis : []).map((b) => {
-        if (b && typeof b === 'object' && (b.space || 'main') === 'main' && b.id && b.id !== tid && finalTargets.has(b.id)) {
+        if (b && typeof b === 'object' && (b.space || 'main') === 'main' && b.id && b.id !== tid && finalTargets.has(b.id) && !hasExactSpanRef(b)) {
           if (isCyclicEdge(tid, b.id)) {
             if (b.version !== undefined) {
               versionChanged = true;
@@ -153,7 +161,7 @@ export function resolveAndRenderRangeBatch({
         if (!c || !Array.isArray(c.evidenceRefs) || c.evidenceRefs.length === 0) return c;
         let cChanged = false;
         const nextRefs = c.evidenceRefs.map((ref) => {
-          if (ref && typeof ref === 'object' && ref.space === 'main' && ref.id && ref.id !== tid && finalTargets.has(ref.id)) {
+          if (ref && typeof ref === 'object' && ref.space === 'main' && ref.id && ref.id !== tid && finalTargets.has(ref.id) && !hasExactSpanRef(ref)) {
             if (isCyclicEdge(tid, ref.id)) {
               if (ref.version !== undefined) {
                 cChanged = true;
@@ -191,7 +199,7 @@ export function resolveAndRenderRangeBatch({
   for (const [id, doc] of pendingDocs.entries()) {
     if (renderedPending.has(id)) continue;
     if (redirectMap.size > 0) {
-      const rw = rewriteDocReferences({ id, meta: doc.meta, claims: doc.claims, redirectMap, targetFinalVersions });
+      const rw = rewriteDocReferences({ id, meta: doc.meta, claims: doc.claims, redirectMap, targetFinalVersions, sourceOrigVersions });
       if (rw.changed) {
         doc.meta = applyRedirectMetadata(doc.meta, rw, { id, isUntouchedReferrer: false, origVersion: doc.origVersion, reqId, nowIso });
         doc.claims = rw.claims;
@@ -252,11 +260,11 @@ export function resolveAndRenderRangeBatch({
       if (!refId || deletedEntries.has(refId) || pendingDocs.has(refId)) continue;
       const refLoaded = loadCanonicalEntryForUpdate({ root, indexDb, id: refId, host, runtimeDir });
       if (!refLoaded.row || refLoaded.row.lifecycle !== 'active' || refLoaded.row.publication !== 'published') continue;
-      const rw = rewriteDocReferences({ id: refId, meta: refLoaded.meta, claims: refLoaded.claims, redirectMap, targetFinalVersions });
+      const rw = rewriteDocReferences({ id: refId, meta: refLoaded.meta, claims: refLoaded.claims, redirectMap, targetFinalVersions, sourceOrigVersions });
       if (!rw.changed) continue;
       const refMeta = applyRedirectMetadata(refLoaded.meta, rw, { id: refId, isUntouchedReferrer: true, origVersion: refLoaded.row.version, reqId, nowIso });
       const refRendered = renderCanonicalMarkdown(refMeta, refLoaded.body, { claims: rw.claims });
-      untouchedRedirects.push({ id: refId, content: refRendered.content, expectedVersion: refLoaded.row.version });
+      untouchedRedirects.push({ id: refId, version: refRendered.version, content: refRendered.content, expectedVersion: refLoaded.row.version });
     }
   }
 
@@ -264,8 +272,11 @@ export function resolveAndRenderRangeBatch({
   const expectedVersions = {};
   const expectedAbsentIds = [];
   const recheckTriggers = [];
+  const committedVersions = {};
+  const deletedIds = [...deletedEntries.keys()];
   for (const { rendered, doc } of renderedPending.values()) {
     snapshotOps.push({ kind: 'verified', id: doc.id, content: rendered.content });
+    committedVersions[doc.id] = rendered.version;
     Object.assign(expectedVersions, doc.expectedVersions);
     if (doc.isNew) expectedAbsentIds.push(doc.id);
     for (const rt of doc.recheckTriggers) {
@@ -279,8 +290,9 @@ export function resolveAndRenderRangeBatch({
   }
   for (const u of untouchedRedirects) {
     snapshotOps.push({ kind: 'verified', id: u.id, content: u.content });
+    committedVersions[u.id] = u.version;
     expectedVersions[u.id] = u.expectedVersion;
   }
 
-  return { renderedPending, untouchedRedirects, snapshotOps, expectedVersions, expectedAbsentIds, recheckTriggers };
+  return { renderedPending, untouchedRedirects, snapshotOps, expectedVersions, expectedAbsentIds, recheckTriggers, committedVersions, deletedIds };
 }

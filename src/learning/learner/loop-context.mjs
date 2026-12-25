@@ -23,7 +23,7 @@ import {
   hydratePreknowledgeBackingEvidence,
 } from './access-filter.mjs';
 
-export function resolveSegmentLastActivityAt(stateDb, sess, seg, accessState) {
+function resolveSegmentLastActivityAt(stateDb, sess, seg, accessState) {
   const fromAccess = Number(accessState?.lastLlmAt);
   if (Number.isFinite(fromAccess) && fromAccess > 0) return fromAccess;
   if (stateDb && sess?.conv_id && seg?.seg_id) {

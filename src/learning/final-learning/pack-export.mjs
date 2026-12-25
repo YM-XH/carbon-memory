@@ -9,7 +9,7 @@ import {
   DISTILLATION_SCHEMA_VERSION,
   entryMatchesFinalScope,
 } from '../../governance/evidence-lineage.mjs';
-import { buildFrozenVaultAtlas, scanVaultStructuralAnomalies } from '../final-radar.mjs';
+import { buildFrozenVaultAtlas, collectActiveEntryVersionsMap, filterStaleFlagsForProfile, scanVaultStructuralAnomalies } from '../final-radar.mjs';
 import { summarizeRelearnRun } from '../relearn.mjs';
 import { markCaseNeedsRematerialize } from './adjudication.mjs';
 import {
@@ -237,7 +237,67 @@ export function exportFinalLearningPack({
       for (const id of atlas.authorizedIds) {
         targetAdverseObsHashes[id] = computeActiveAdverseObsHash(indexDb, id);
       }
+      const allActiveVersions = resolvedRecipient ? collectActiveEntryVersionsMap(indexDb) : atlas.entryVersions;
+      const allAdverseObsHashes = {};
+      for (const id of Object.keys(allActiveVersions)) {
+        allAdverseObsHashes[id] = id in targetAdverseObsHashes
+          ? targetAdverseObsHashes[id]
+          : computeActiveAdverseObsHash(indexDb, id);
+      }
       const inputFingerprint = sha256Canonical(atlas.entryVersions);
+      const authSet = new Set(atlas.authorizedIds);
+      const isRestrictedProfile = Boolean(resolvedRecipient);
+      const allowPrivateDeleted = !resolvedRecipient || resolvedRecipient?.dataAccess?.allowPrivate !== false;
+      const rawStaleFlags = Array.isArray(radar.governanceSignals?.staleFlags) ? radar.governanceSignals.staleFlags : [];
+      const rawRetirementCandidates = Array.isArray(radar.retirementCandidates) ? radar.retirementCandidates : [];
+      const safeStaleFlags = filterStaleFlagsForProfile(rawStaleFlags, {
+        authorizedIdSet: authSet,
+        profile: resolvedRecipient,
+        policy,
+        recipient: 'final_learning',
+      });
+      const safeRetirementCandidates = isRestrictedProfile
+        ? rawRetirementCandidates.filter((rc) => authSet.has(rc.id))
+        : rawRetirementCandidates;
+      const deliveredStaleFlags = safeStaleFlags.slice(0, 15);
+      const openStaleFlagIdsByEntry = {};
+      const openStaleFlagsByEntry = {};
+      for (const f of deliveredStaleFlags) {
+        if (f?.entryId && Array.isArray(f.flagIds) && f.flagIds.length > 0) {
+          openStaleFlagIdsByEntry[f.entryId] = [...f.flagIds];
+          openStaleFlagsByEntry[f.entryId] = Array.isArray(f.flagSnapshots) && f.flagSnapshots.length > 0
+            ? f.flagSnapshots.map((s) => ({
+                id: Number(s.id),
+                detail: String(s.detail ?? ''),
+                detailHash: String(s.detailHash ?? ''),
+                createdAt: Number(s.createdAt ?? 0),
+              }))
+            : f.flagIds.map((fid) => ({
+                id: Number(fid),
+                detail: String(f.latestDetail ?? ''),
+                detailHash: '',
+                createdAt: Number(f.latestAt ?? 0),
+              }));
+        }
+      }
+      const excludedEntriesByDataAccess = Math.max(0, (radar.coverageAudit?.totalActivePublished ?? atlas.entryCount) - atlas.entryCount);
+      const excludedStaleFlagsByDataAccess = Math.max(0, rawStaleFlags.length - safeStaleFlags.length);
+      const safeCoverageAudit = {
+        ...(radar.coverageAudit ?? {
+          totalActivePublished: atlas.entryCount,
+          activeCurrentCount: atlas.entryCount,
+          retiredHistoricalCount: 0,
+          userMaintainedCount: 0,
+          parkedProjectEntriesCount: 0,
+          openStaleFlagsCount: 0,
+          actionableStaleFlagsCount: 0,
+          retirementCandidatesCount: 0,
+        }),
+        excludedEntriesByDataAccess,
+        excludedStaleFlagsByDataAccess,
+        excludedByDataAccessCount: excludedEntriesByDataAccess + excludedStaleFlagsByDataAccess,
+      };
+
       const serverManifest = {
         packId,
         runId: null,
@@ -251,20 +311,20 @@ export function exportFinalLearningPack({
         inputFingerprint,
         targetVersions: atlas.entryVersions,
         targetAdverseObsHashes,
-        premiseVersions: atlas.entryVersions,
-        premiseAdverseObsHashes: targetAdverseObsHashes,
+        premiseVersions: allActiveVersions,
+        premiseAdverseObsHashes: allAdverseObsHashes,
         targetPremises: {},
         allowedTargetIds: atlas.authorizedIds,
         deliveredEvidenceKeys: atlas.authorizedIds.flatMap((id) => [`main:${id}`, `main:${id}@${atlas.entryVersions[id]}`]),
+        openStaleFlagIdsByEntry,
+        openStaleFlagsByEntry,
+        coverageAudit: safeCoverageAudit,
         cases: [],
         createdAt: now,
       };
       stateDb.prepare('INSERT OR REPLACE INTO runtime_kv(key, value_json, updated_at) VALUES (?, ?, ?)')
         .run(`${FINAL_PACK_PREFIX}${packId}`, JSON.stringify(serverManifest), now);
 
-      const authSet = new Set(atlas.authorizedIds);
-      const isRestrictedProfile = Boolean(resolvedRecipient);
-      const allowPrivateDeleted = !resolvedRecipient || resolvedRecipient?.dataAccess?.allowPrivate !== false;
       const safeDeltaAdded = isRestrictedProfile ? radar.delta.added.filter((id) => authSet.has(id)) : radar.delta.added;
       const safeDeltaModified = isRestrictedProfile ? radar.delta.modified.filter((id) => authSet.has(id)) : radar.delta.modified;
       const safeDeltaDeleted = allowPrivateDeleted ? radar.delta.deleted : [];
@@ -316,6 +376,9 @@ export function exportFinalLearningPack({
             waitingDeferredGapsCount: safeWaitingDeferredGaps.length,
             pendingCandidatesCount: safePendingCandidates.length,
             highFrictionTelemetryCount: safeHighFrictionTelemetry.length,
+            openStaleFlagsCount: safeStaleFlags.length,
+            actionableStaleFlagsCount: safeStaleFlags.filter((f) => !f.hasPendingReview).length,
+            retirementCandidatesCount: safeRetirementCandidates.length,
             ...(allowPrivateDeleted ? {} : { activeSessionDrafts: 0 }),
           }
         : radar.summary;
@@ -328,6 +391,7 @@ export function exportFinalLearningPack({
         hierarchicalFallback: atlas.hierarchicalFallback,
         hasBaseline: radar.hasBaseline,
         pressureScore: radar.pressureScore,
+        coverageAudit: safeCoverageAudit,
         delta: {
           added: safeDeltaAdded.slice(0, 60),
           modified: safeDeltaModified.slice(0, 60),
@@ -345,6 +409,10 @@ export function exportFinalLearningPack({
           adverseObservations: safeAdverseObservations.slice(0, 10),
           highFrictionTelemetry: safeHighFrictionTelemetry.slice(0, 10),
           pendingCandidates: safePendingCandidates.slice(0, 10),
+          staleFlags: deliveredStaleFlags.map(({ entryId, count, latestDetail, latestAt, zone, title, userMaintained, hasPendingReview }) => ({
+            entryId, count, latestDetail, latestAt, zone, title, userMaintained, hasPendingReview,
+          })),
+          retirementCandidates: safeRetirementCandidates.slice(0, 20),
         },
       };
       const pack = {

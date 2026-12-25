@@ -1,5 +1,12 @@
+import { loadPolicy } from '../../core/policy.mjs';
 import { applyMarkdownPatchOps, evaluateAntiDestructionGuards } from '../../domain/markdown-patch.mjs';
 import { inferDefaultZone, normalizeSingleTrackMeta } from '../../domain/types.mjs';
+import {
+  computeMonotonicEntryPrivacy,
+  enforceKnowledgeZoneAndMemberships,
+  extractNewlyAddedRefs,
+  loadActiveProjectIdSet,
+} from '../write-invariants.mjs';
 import { evaluateFactAndLineageForOp } from './fact-and-lineage.mjs';
 import {
   isProjectDynamicSurfaceOnlyRevise,
@@ -59,6 +66,10 @@ export function validateAndPlanOperations({
   const companionEvents = [];
   const advisories = [];
   const recheckTriggers = [];
+  const effectivePolicy = context?.policy ?? (() => {
+    try { return root ? loadPolicy(root) : null; } catch { return null; }
+  })();
+  const activeProjectSet = loadActiveProjectIdSet(indexDb);
 
   for (let idx = 0; idx < operations.length; idx++) {
     const op = operations[idx];
@@ -243,8 +254,19 @@ export function validateAndPlanOperations({
     }
 
     // Normalize metadata
+    const effectiveForm = op.form ?? existingRow?.form ?? 'memory';
+    if (op.action === 'create' && Boolean(op.historical) && effectiveForm === 'cognition') {
+      return {
+        ok: false,
+        code: 'HISTORICAL_COGNITION_FORBIDDEN',
+        index: idx,
+        id: entryId,
+        expectedFields: ['historical', 'form'],
+        message: `operations[${idx}] (${entryId}) 禁止将 core/domain/project 认知卡标记为 historical: true。`,
+      };
+    }
     const meta = normalizeSingleTrackMeta({
-      form: op.form ?? existingRow?.form ?? 'memory',
+      form: effectiveForm,
       type: op.type ?? existingRow?.mem_type ?? 'knowledge',
       cognitionKind: op.cognitionKind ?? existingRow?.cognition_kind,
       knowledgeKind: op.knowledgeKind ?? existingRow?.knowledge_kind,
@@ -264,6 +286,7 @@ export function validateAndPlanOperations({
       claims: preservedClaims,
       claimLineage: op.claimLineage ?? null,
       eventAt: op.eventAt ?? existingRow?.event_at,
+      historical: op.action === 'create' ? Boolean(op.historical) : Boolean(existingRow?.historical),
       outcome: op.outcome ?? existingRow?.outcome,
       zone: op.zone ?? existingRow?.zone ?? null,
       track: op.track ?? existingRow?.track ?? null,
@@ -348,6 +371,33 @@ export function validateAndPlanOperations({
       ? normalizeLatexDelimiters(rawProposedBody)
       : rawProposedBody;
     const candidateBodyText = String(normalizedOpContent ?? existingRow?.body ?? '');
+    const prevRefs = existingRow
+      ? [
+          ...parseJson(existingRow.basis_json, []),
+          ...existingClaimRowsMapped.flatMap((c) => (Array.isArray(c?.evidenceRefs) ? c.evidenceRefs : [])),
+        ]
+      : [];
+    const mainSourceRefs = (Array.isArray(op.sourceIds) ? op.sourceIds : [])
+      .map((sRef) => deliveredRefs.get(sRef))
+      .filter((dr) => dr?.space === 'main' && dr?.id)
+      .map((dr) => ({ space: 'main', id: dr.id }));
+    const nextRefs = [
+      ...(Array.isArray(op.basis) ? op.basis : []),
+      ...preservedClaims.flatMap((c) => (Array.isArray(c?.evidenceRefs) ? c.evidenceRefs : [])),
+      ...mainSourceRefs,
+    ];
+    meta.privacy = computeMonotonicEntryPrivacy({
+      title: meta.title,
+      body: candidateBodyText,
+      claims: preservedClaims,
+      tags: meta.tags,
+      indexDb,
+      policy: effectivePolicy,
+      existingPrivacy: existingRow?.privacy ?? null,
+      newMainRefs: extractNewlyAddedRefs(prevRefs, nextRefs),
+      requestedPrivacy: op.privacy ?? null,
+      allowExplicitDowngrade: isDirectWrite,
+    });
     if (isStage1Learning && isRevisionAction && !isDynProjectRefresh && activeNegatives.length === 0) {
       const maxShrinkRatio = Number(context.reviseMaxShrinkRatio ?? 0.25);
       const guardRes = evaluateAntiDestructionGuards(existingRow?.body ?? '', candidateBodyText, {
@@ -505,57 +555,28 @@ export function validateAndPlanOperations({
       if (meta.zone === 'idea' && meta.form === 'memory' && !meta.track) {
         meta.track = 'general';
       }
-      if (meta.zone === 'knowledge' && meta.form === 'memory' && (meta.memType === 'decision' || meta.memType === 'experience' || meta.timelineModule || /-timeline-\d{6,8}/i.test(entryId))) {
-        return {
-          ok: false,
-          code: 'TIMELINE_OR_DECISION_FORBIDDEN_IN_KNOWLEDGE',
-          index: idx,
-          id: entryId,
-          expectedFields: ['zone', 'type', 'timelineModule'],
-          message: `operations[${idx}] (${entryId}) 含时间轴标记或为 ${meta.memType} 类型，禁止写入 zone="knowledge"，请改写入 zone="project"。`,
-        };
-      }
     }
 
-    // Structural knowledge membership guard & stale belongs_to cleanup (keep project/domain separation clean; zero private regexes!)
+    // Shared knowledge-zone isolation, project/domain membership guard & stale belongs_to cleanup
     if (isStage1Learning && (op.action === 'create' || isRevisionAction) && meta.form === 'memory') {
-      let activeProjectIds = [];
-      if (indexDb) {
-        try {
-          activeProjectIds = indexDb.prepare(`
-            SELECT id FROM entries
-            WHERE space = 'main' AND lifecycle = 'active' AND publication = 'published'
-              AND form = 'cognition' AND cognition_kind = 'project'
-          `).all().map((r) => String(r.id || '').toLowerCase()).filter(Boolean);
-        } catch {}
-      }
-      const activeProjSet = new Set(activeProjectIds);
-      if (meta.zone === 'knowledge') {
-        const badProjMem = (meta.memberships ?? []).find((m) => m && m.id && !String(m.id).startsWith('domain-') && !String(m.id).startsWith('topic-') && activeProjSet.has(String(m.id).toLowerCase()));
-        if (badProjMem) {
-          return {
-            ok: false,
-            code: 'PROJECT_ID_IN_KNOWLEDGE_MEMBERSHIPS',
-            index: idx,
-            id: entryId,
-            expectedFields: ['zone', 'memberships'],
-            message: `operations[${idx}] (${entryId}) 为 zone="knowledge" 却挂入具体项目 "${badProjMem.id}"；纯知识应挂入 "domain-*" 或改为 zone="project"。`,
-          };
-        }
-        if (meta.memType === 'knowledge' && !meta.knowledgeKind) {
-          meta.knowledgeKind = 'fact';
-        }
-      }
-      if (Array.isArray(meta.relations) && meta.relations.length > 0) {
-        const memIdSet = new Set((meta.memberships ?? []).map((m) => String(m?.id ?? m ?? '').trim()).filter(Boolean));
-        meta.relations = meta.relations.filter((r) => {
-          if (!r || r.type !== 'belongs_to') return true;
-          const tgt = String(r.target ?? '').trim();
-          if (!tgt) return false;
-          if (memIdSet.has(tgt)) return true;
-          if (tgt.startsWith('domain-') || activeProjSet.has(tgt.toLowerCase())) return false;
-          return true;
-        });
+      const invRes = enforceKnowledgeZoneAndMemberships({
+        entryId,
+        meta,
+        indexDb,
+        activeProjectSet,
+        enforceKnowledgeGuards: true,
+        validateExplicitDomains: false,
+        allowLegacyTopicIds: true,
+      });
+      if (!invRes.ok) {
+        return {
+          ok: false,
+          code: invRes.code,
+          index: idx,
+          id: entryId,
+          expectedFields: invRes.expectedFields,
+          message: `operations[${idx}] (${entryId}) ${invRes.message}`,
+        };
       }
     }
 

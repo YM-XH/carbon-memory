@@ -1,7 +1,28 @@
 // L0 Deterministic Structural Radar, Version-Map Delta, Baseline Seeding & Frozen 5+1 Vault Atlas
 // Strictly read-only scans ($0 external API cost). Never mutates Markdown files.
-import { estimateTokens } from '../core/constants.mjs';
+import { estimateTokens, sha256Text } from '../core/constants.mjs';
 import { isEntryAuthorizedForProfile } from '../core/data-access.mjs';
+
+export function filterStaleFlagsForProfile(staleFlags = [], { authorizedIdSet = null, profile = null, policy = null, recipient = 'final_learning' } = {}) {
+  const list = Array.isArray(staleFlags) ? staleFlags : [];
+  if (!profile) return list;
+  return list.filter((f) => {
+    if (!f?.entryId) return false;
+    if (authorizedIdSet && !authorizedIdSet.has(f.entryId)) return false;
+    const tags = Array.isArray(f.tags) ? f.tags : [];
+    const entryOk = isEntryAuthorizedForProfile(profile, {
+      text: f.title ?? '',
+      privacy: f.privacy ?? 'private',
+      tags,
+    }, { policy, recipient });
+    if (!entryOk) return false;
+    return isEntryAuthorizedForProfile(profile, {
+      text: `${f.title ?? ''}\n${f.latestDetail ?? ''}`,
+      privacy: f.privacy ?? policy?.privacy?.defaultCorpusPrivacy ?? 'private',
+      tags,
+    }, { policy, recipient });
+  });
+}
 import {
   computeDistillationFingerprint,
   DISTILLATION_SCHEMA_VERSION,
@@ -218,6 +239,17 @@ export function scanVaultStructuralAnomalies(stateDb, indexDb, { now = Date.now(
       semanticOrphans: [],
       duplicateClusters: [],
       staleOpenQuestions: [],
+      retirementCandidates: [],
+      coverageAudit: {
+        totalActivePublished: 0,
+        activeCurrentCount: 0,
+        retiredHistoricalCount: 0,
+        userMaintainedCount: 0,
+        parkedProjectEntriesCount: 0,
+        openStaleFlagsCount: 0,
+        actionableStaleFlagsCount: 0,
+        retirementCandidatesCount: 0,
+      },
       governanceSignals: {
         pendingFinalCount: 0,
         openReviewCases: [],
@@ -226,9 +258,14 @@ export function scanVaultStructuralAnomalies(stateDb, indexDb, { now = Date.now(
         pendingCandidates: [],
         activeSessionDrafts: 0,
         highFrictionTelemetry: [],
+        staleFlags: [],
       },
       summary: {
         totalActivePublished: 0,
+        activeCurrentCount: 0,
+        retiredHistoricalCount: 0,
+        userMaintainedCount: 0,
+        parkedProjectEntriesCount: 0,
         deltaChangedCount: 0,
         belongsToDriftCount: 0,
         semanticOrphansCount: 0,
@@ -241,24 +278,38 @@ export function scanVaultStructuralAnomalies(stateDb, indexDb, { now = Date.now(
         pendingCandidatesCount: 0,
         activeSessionDrafts: 0,
         highFrictionTelemetryCount: 0,
+        openStaleFlagsCount: 0,
+        actionableStaleFlagsCount: 0,
+        retirementCandidatesCount: 0,
       },
     };
   }
 
   const entries = indexDb.prepare(`
     SELECT id, version, form, mem_type, cognition_kind, knowledge_kind, zone, project_status,
-           title, purpose, body, event_at, updated_at, user_maintained,
+           title, purpose, body, event_at, updated_at, historical, privacy, user_maintained,
            memberships_json, basis_json, tags_json, aliases_json, parameters_json, open_questions_json
     FROM entries
     WHERE space = 'main' AND lifecycle = 'active' AND publication = 'published'
     ORDER BY id ASC
   `).all();
 
+  const entryById = new Map(entries.map((e) => [e.id, e]));
   const inactiveProjectIds = new Set(
     entries
       .filter((e) => e.form === 'cognition' && e.cognition_kind === 'project' && ['parked', 'archived', 'done'].includes(e.project_status || 'active'))
       .map((e) => e.id),
   );
+  const activeProjectCardDates = new Map();
+  for (const e of entries) {
+    if (e.form === 'cognition' && e.cognition_kind === 'project' && !inactiveProjectIds.has(e.id)) {
+      const evStr = e.event_at ? String(e.event_at).slice(0, 10) : '';
+      if (/^\d{4}-\d{2}-\d{2}$/.test(evStr)) {
+        const ms = Date.parse(`${evStr}T00:00:00.000Z`);
+        if (Number.isFinite(ms)) activeProjectCardDates.set(e.id, { date: evStr, ms });
+      }
+    }
+  }
 
   let edges = [];
   try {
@@ -291,10 +342,25 @@ export function scanVaultStructuralAnomalies(stateDb, indexDb, { now = Date.now(
   const semanticOrphans = [];
   const staleOpenQuestions = [];
   const clusterPool = [];
+  const projectActiveNodesByProject = new Map();
+  let retiredHistoricalCount = 0;
+  let userMaintainedCount = 0;
+  let parkedProjectEntriesCount = 0;
 
   for (const e of entries) {
+    if (e.historical) retiredHistoricalCount += 1;
+    if (e.user_maintained) userMaintainedCount += 1;
     const mems = memsById.get(e.id) ?? [];
     const belongsToInactiveProject = mems.length > 0 && mems.every((m) => inactiveProjectIds.has(m));
+    if (inactiveProjectIds.has(e.id) || belongsToInactiveProject) parkedProjectEntriesCount += 1;
+    if (e.zone === 'project' && e.form === 'memory' && !e.historical && !belongsToInactiveProject) {
+      for (const mid of mems) {
+        if (activeProjectCardDates.has(mid)) {
+          if (!projectActiveNodesByProject.has(mid)) projectActiveNodesByProject.set(mid, []);
+          projectActiveNodesByProject.get(mid).push(e);
+        }
+      }
+    }
     const outList = outEdgesById.get(e.id) ?? [];
     const outSem = outList.filter((x) => x.rel_type !== 'belongs_to').length;
     const inSem = inSemEdgesById.get(e.id) ?? 0;
@@ -361,6 +427,37 @@ export function scanVaultStructuralAnomalies(stateDb, indexDb, { now = Date.now(
   semanticOrphans.sort((a, b) => b.bodyLen - a.bodyLen || a.id.localeCompare(b.id));
   staleOpenQuestions.sort((a, b) => b.ageDays - a.ageDays || b.openQuestionsCount - a.openQuestionsCount);
 
+  // Project retirement candidates (informational feed for L2 semantic review; never auto-retired by L0)
+  const retirementCandidates = [];
+  const seenRetirementIds = new Set();
+  for (const [projectId, nodes] of projectActiveNodesByProject.entries()) {
+    if (nodes.length <= 12) continue;
+    const cardDate = activeProjectCardDates.get(projectId);
+    if (!cardDate) continue;
+    for (const node of nodes) {
+      if (seenRetirementIds.has(node.id)) continue;
+      const evStr = node.event_at ? String(node.event_at).slice(0, 10) : '';
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(evStr)) continue;
+      const nodeMs = Date.parse(`${evStr}T00:00:00.000Z`);
+      if (!Number.isFinite(nodeMs)) continue;
+      const ageBehindCardDays = Math.floor((cardDate.ms - nodeMs) / 86_400_000);
+      if (ageBehindCardDays >= 14) {
+        seenRetirementIds.add(node.id);
+        retirementCandidates.push({
+          id: node.id,
+          projectId,
+          title: node.title,
+          eventAt: evStr,
+          projectCardEventAt: cardDate.date,
+          ageBehindCardDays,
+          bodyLen: String(node.body ?? '').length,
+        });
+      }
+    }
+  }
+  retirementCandidates.sort((a, b) => b.ageBehindCardDays - a.ageBehindCardDays || a.eventAt.localeCompare(b.eventAt) || a.id.localeCompare(b.id));
+  const cappedRetirementCandidates = retirementCandidates.slice(0, 20);
+
   // Pairwise duplicate candidate detection within same zone
   const duplicateClusters = [];
   const usedInCluster = new Set();
@@ -413,9 +510,19 @@ export function scanVaultStructuralAnomalies(stateDb, indexDb, { now = Date.now(
   let pendingCandidates = [];
   let activeSessionDrafts = 0;
   let highFrictionTelemetry = [];
+  const pendingReviewEntryIds = new Set();
+  const staleFlags = [];
 
   try {
-    pendingFinalCount = Number(indexDb.prepare("SELECT COUNT(*) AS c FROM review_cases WHERE status = 'pending_final'").get()?.c ?? 0);
+    const pRows = indexDb.prepare("SELECT id, target_ids_json, status FROM review_cases WHERE status IN ('pending_final', 'awaiting_user')").all();
+    for (const r of pRows) {
+      if (r.status === 'pending_final') pendingFinalCount += 1;
+      if (r.id) pendingReviewEntryIds.add(r.id);
+      const tIds = parseJson(r.target_ids_json, []);
+      if (Array.isArray(tIds)) {
+        for (const tid of tIds) if (tid) pendingReviewEntryIds.add(String(tid));
+      }
+    }
   } catch {}
   try {
     openReviewCases = indexDb.prepare(
@@ -446,7 +553,63 @@ export function scanVaultStructuralAnomalies(stateDb, indexDb, { now = Date.now(
         'SELECT entry_id AS id, adopted_refuted_count AS refuted, system_stale_delivery_count AS stale FROM memory_value_telemetry WHERE adopted_refuted_count > 0 OR system_stale_delivery_count > 0 LIMIT 20',
       ).all();
     } catch {}
+    try {
+      const flagRows = stateDb.prepare(
+        "SELECT id, entry_id, detail, task_id, created_at FROM retrieval_feedback WHERE issue = 'stale' AND status = 'open' AND entry_id IS NOT NULL AND entry_id != '' ORDER BY created_at DESC",
+      ).all();
+      const byEntry = new Map();
+      for (const fr of flagRows) {
+        const eid = String(fr.entry_id).trim();
+        const entryRow = entryById.get(eid);
+        if (!entryRow) continue;
+        if (!byEntry.has(eid)) {
+          byEntry.set(eid, {
+            entryId: eid,
+            flagIds: [],
+            flagSnapshots: [],
+            count: 0,
+            latestDetail: String(fr.detail ?? ''),
+            latestAt: Number(fr.created_at ?? 0),
+            zone: entryRow.zone ?? null,
+            title: entryRow.title ?? eid,
+            userMaintained: Boolean(entryRow.user_maintained),
+            privacy: entryRow.privacy ?? 'private',
+            tags: parseJson(entryRow.tags_json, []),
+            hasPendingReview: pendingReviewEntryIds.has(eid),
+          });
+        }
+        const agg = byEntry.get(eid);
+        const detailText = String(fr.detail ?? '');
+        const ts = Number(fr.created_at ?? 0);
+        agg.flagIds.push(Number(fr.id));
+        agg.flagSnapshots.push({
+          id: Number(fr.id),
+          detail: detailText,
+          detailHash: sha256Text(detailText),
+          createdAt: ts,
+        });
+        agg.count += 1;
+        if (ts > agg.latestAt) {
+          agg.latestAt = ts;
+          agg.latestDetail = detailText;
+        }
+      }
+      staleFlags.push(...byEntry.values());
+      staleFlags.sort((a, b) => Number(a.hasPendingReview) - Number(b.hasPendingReview) || b.latestAt - a.latestAt || a.entryId.localeCompare(b.entryId));
+    } catch {}
   }
+
+  const actionableStaleFlags = staleFlags.filter((f) => !f.hasPendingReview);
+  const coverageAudit = {
+    totalActivePublished: entries.length,
+    activeCurrentCount: Math.max(0, entries.length - retiredHistoricalCount),
+    retiredHistoricalCount,
+    userMaintainedCount,
+    parkedProjectEntriesCount,
+    openStaleFlagsCount: staleFlags.length,
+    actionableStaleFlagsCount: actionableStaleFlags.length,
+    retirementCandidatesCount: cappedRetirementCandidates.length,
+  };
 
   const effChanged = delta.hasBaseline ? delta.changedCount : Math.min(delta.changedCount, 25);
   const pressureScore = Number((
@@ -458,7 +621,9 @@ export function scanVaultStructuralAnomalies(stateDb, indexDb, { now = Date.now(
     5.0 * highFrictionTelemetry.length +
     5.0 * adverseObservations.length +
     3.0 * openReviewCases.length +
-    0.15 * Math.min(belongsToDrift.length, 40)
+    0.15 * Math.min(belongsToDrift.length, 40) +
+    6.0 * Math.min(actionableStaleFlags.length, 10) +
+    0.5 * Math.min(cappedRetirementCandidates.length, 20)
   ).toFixed(2));
 
   return {
@@ -470,6 +635,8 @@ export function scanVaultStructuralAnomalies(stateDb, indexDb, { now = Date.now(
     semanticOrphans,
     duplicateClusters: duplicateClusters.slice(0, 15),
     staleOpenQuestions: staleOpenQuestions.slice(0, 20),
+    retirementCandidates: cappedRetirementCandidates,
+    coverageAudit,
     governanceSignals: {
       pendingFinalCount,
       openReviewCases,
@@ -478,9 +645,14 @@ export function scanVaultStructuralAnomalies(stateDb, indexDb, { now = Date.now(
       pendingCandidates,
       activeSessionDrafts,
       highFrictionTelemetry,
+      staleFlags,
     },
     summary: {
       totalActivePublished: entries.length,
+      activeCurrentCount: coverageAudit.activeCurrentCount,
+      retiredHistoricalCount,
+      userMaintainedCount,
+      parkedProjectEntriesCount,
       deltaChangedCount: delta.changedCount,
       belongsToDriftCount: belongsToDrift.length,
       semanticOrphansCount: semanticOrphans.length,
@@ -493,6 +665,9 @@ export function scanVaultStructuralAnomalies(stateDb, indexDb, { now = Date.now(
       pendingCandidatesCount: pendingCandidates.length,
       activeSessionDrafts,
       highFrictionTelemetryCount: highFrictionTelemetry.length,
+      openStaleFlagsCount: staleFlags.length,
+      actionableStaleFlagsCount: actionableStaleFlags.length,
+      retirementCandidatesCount: cappedRetirementCandidates.length,
     },
   };
 }
@@ -503,7 +678,7 @@ export function buildFrozenVaultAtlas(indexDb, { profile = null, policy = null, 
   }
   const rows = indexDb.prepare(`
     SELECT id, version, form, mem_type, cognition_kind, knowledge_kind, zone, project_status,
-           title, purpose, body, event_at, privacy, user_maintained, memberships_json, tags_json
+           title, purpose, body, event_at, historical, privacy, user_maintained, memberships_json, tags_json
     FROM entries
     WHERE space = 'main' AND lifecycle = 'active' AND publication = 'published'
     ORDER BY id ASC
@@ -565,6 +740,7 @@ export function buildFrozenVaultAtlas(indexDb, { profile = null, policy = null, 
     const rels = semRelCount.get(r.id) ?? 0;
     const flags = [];
     if (r.user_maintained) flags.push('UM');
+    if (r.historical) flags.push('HIST');
     if (r.project_status && r.project_status !== 'active') flags.push(r.project_status);
     const flagStr = flags.length ? ` ${flags.join(',')}` : '';
     const title = String(r.title ?? r.id).replace(/\s+/g, ' ').trim();

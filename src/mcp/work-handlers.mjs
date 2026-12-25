@@ -64,12 +64,44 @@ export class WorkHandlers {
     return queryPendingEscalationsForId(this, id);
   }
 
-  _recordMaintenanceAudit(params) {
-    return recordMaintenanceAudit(this, params);
+  _recordMaintenanceAudit({
+    opId,
+    requestId,
+    directiveRef,
+    actor = 'work_model_explicit',
+    action,
+    entryId,
+    prevVersion = null,
+    nextVersion = null,
+    commitId = null,
+    snapshotId = null,
+    patchSummary = {},
+    originalExpression = null,
+    verificationStatus = 'pending_corpus_audit',
+    sessionMeta = {},
+    now = Date.now(),
+  }) {
+    return recordMaintenanceAudit(this, {
+      opId,
+      requestId,
+      directiveRef,
+      actor,
+      action,
+      entryId,
+      prevVersion,
+      nextVersion,
+      commitId,
+      snapshotId,
+      patchSummary,
+      originalExpression,
+      verificationStatus,
+      sessionMeta,
+      now,
+    });
   }
 
-  _loadIntersectingPendingCaseEvents(entryId, opts) {
-    return loadIntersectingPendingCaseEvents(this, entryId, opts);
+  _loadIntersectingPendingCaseEvents(entryId, { opId, action, nextVersion, now = Date.now() }) {
+    return loadIntersectingPendingCaseEvents(this, entryId, { opId, action, nextVersion, now });
   }
 
   handleRemember(args = {}) {

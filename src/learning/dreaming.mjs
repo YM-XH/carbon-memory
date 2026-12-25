@@ -1,6 +1,7 @@
 import { loadPolicy, resolveRoleModelConfig } from '../core/policy.mjs';
 import { checkDistillationInputChanged, DISTILLATION_SCHEMA_VERSION, entryMatchesFinalScope } from '../governance/evidence-lineage.mjs';
-import { computeVersionDelta, scanVaultStructuralAnomalies } from './final-radar.mjs';
+import { computeVersionDelta, filterStaleFlagsForProfile, scanVaultStructuralAnomalies } from './final-radar.mjs';
+import { loadProviderProfile } from './providers.mjs';
 import { isTaskOrphanedRunning } from './scheduler.mjs';
 
 const DREAM_LAST_CHECK_KEY = 'dreaming:last_check';
@@ -155,6 +156,7 @@ export function evaluateFinalLearningSchedule({
   stateDb,
   indexDb = null,
   policy = null,
+  profile = null,
   now = Date.now(),
   forceRun = false,
   host = null,
@@ -165,6 +167,20 @@ export function evaluateFinalLearningSchedule({
   const stage2Res = resolveStage2Backend(effPolicy);
   const sovereignProfile = stage2Res.autoDispatch ? stage2Res.profileId : null;
   const available = Boolean(stage2Res.autoDispatch && sovereignProfile);
+  let resolvedFinalProfile = (profile && typeof profile === 'object') ? profile : null;
+  if (!resolvedFinalProfile && root && sovereignProfile) {
+    try {
+      resolvedFinalProfile = loadProviderProfile(root, sovereignProfile, { host, runtimeDir }) ?? null;
+    } catch {
+      resolvedFinalProfile = null;
+    }
+  }
+  if (effPolicy?.models?.finalLearning?.dataAccess) {
+    resolvedFinalProfile = {
+      ...(resolvedFinalProfile ?? { id: sovereignProfile ?? 'finalLearning' }),
+      dataAccess: resolvedFinalProfile?.dataAccess ?? effPolicy.models.finalLearning.dataAccess,
+    };
+  }
 
   let pendingFinalCount = 0;
   if (indexDb) {
@@ -314,13 +330,28 @@ export function evaluateFinalLearningSchedule({
   let candidates = [];
   let topCandidate = null;
   let periodicDue = false;
+  let authorizedActionableStaleFlagsCount = Number(radar.summary?.actionableStaleFlagsCount ?? 0);
+  let unauthorizedStaleFlagsCount = 0;
 
   if (cfg.periodicMode === 'vault_atlas') {
     const anchorAt = lastPeriodicAt ?? radar.baselineSavedAt ?? null;
     const daysSinceLast = anchorAt != null ? (now - anchorAt) / 86_400_000 : 0;
-    const pressureTriggered = radar.pressureScore >= cfg.minPressureScore && radar.delta.changedCount >= cfg.minChangedEntries;
+    const actionableStaleCount = Number(radar.summary?.actionableStaleFlagsCount ?? 0);
+    const authorizedActionableStaleFlags = filterStaleFlagsForProfile(
+      (radar.governanceSignals?.staleFlags ?? []).filter((f) => !f.hasPendingReview),
+      { profile: resolvedFinalProfile, policy: effPolicy, recipient: 'final_learning' },
+    );
+    authorizedActionableStaleFlagsCount = authorizedActionableStaleFlags.length;
+    unauthorizedStaleFlagsCount = Math.max(0, actionableStaleCount - authorizedActionableStaleFlagsCount);
+    const effectivePressureScore = Number((
+      radar.pressureScore
+      - 6.0 * Math.min(actionableStaleCount, 10)
+      + 6.0 * Math.min(authorizedActionableStaleFlagsCount, 10)
+    ).toFixed(2));
+    const staleTriggered = authorizedActionableStaleFlagsCount > 0;
+    const pressureTriggered = effectivePressureScore >= cfg.minPressureScore && radar.delta.changedCount >= cfg.minChangedEntries;
     const maxIntervalTriggered = anchorAt != null && daysSinceLast >= cfg.maxIntervalDays && radar.delta.changedCount >= Math.min(3, cfg.minChangedEntries);
-    const hasWork = Boolean(forceRun || (radar.delta.hasBaseline ? (pressureTriggered || maxIntervalTriggered) : (radar.delta.changedCount >= cfg.minChangedEntries)));
+    const hasWork = Boolean(forceRun || staleTriggered || (radar.delta.hasBaseline ? (pressureTriggered || maxIntervalTriggered) : (radar.delta.changedCount >= cfg.minChangedEntries)));
 
     if (cfg.scheduleMode === 'interval') {
       const intervalMs = cfg.intervalHours * 3_600_000;
@@ -349,7 +380,8 @@ export function evaluateFinalLearningSchedule({
         project: null,
         scopeKey: 'vault:atlas',
         changedCount: radar.delta.changedCount,
-        pressureScore: radar.pressureScore,
+        pressureScore: effectivePressureScore,
+        actionableStaleFlagsCount: authorizedActionableStaleFlagsCount,
         lastSavedAt: anchorAt ?? 0,
         earliestChangedAt: radar.baselineSavedAt ?? null,
       }];
@@ -368,7 +400,7 @@ export function evaluateFinalLearningSchedule({
         subtask: 'vault_atlas_synthesis',
         scopeKey: 'vault:atlas',
         count: radar.delta.changedCount,
-        pressureScore: radar.pressureScore,
+        pressureScore: effectivePressureScore,
         maxTargets: cfg.maxReadEntriesPerRun,
         profile: sovereignProfile,
         stage2Backend: stage2Res.backend,
@@ -558,6 +590,8 @@ export function evaluateFinalLearningSchedule({
     reason,
     dueStage,
     hasBaseline: radar.hasBaseline,
+    authorizedActionableStaleFlagsCount,
+    unauthorizedStaleFlagsCount,
     radarSummary: {
       hasBaseline: radar.hasBaseline,
       baselineSavedAt: radar.baselineSavedAt,

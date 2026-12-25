@@ -220,6 +220,13 @@ export function fuseTwoDimensional({
       Array.isArray(it.claimMatches) &&
       it.claimMatches.some((cm) => cm.conditionMatch === 'exact'));
 
+  const qText = String(query ?? '');
+  const isHistoricalQuery = Boolean(
+    filter?.includeHistorical === true ||
+    filter?.includeHistory === true ||
+    /(?:历史|时间线|时间轴|演进|早期|为什么放弃|为何放弃|回滚|作废|曾用|旧方案|旧版)/u.test(qText),
+  );
+
   // Dimension 2: conditionAlignment & cross-domain isolation
   const scored = [];
   for (const item of combined.values()) {
@@ -235,10 +242,9 @@ export function fuseTwoDimensional({
 
     if (item.exactIdMatch) score += 0.5;
     if (item.publication === 'published') score *= 1.05;
-    if (item.historical) score *= 0.55;
+    if (item.historical) score *= (isHistoricalQuery ? 0.92 : 0.55);
 
     // 5+1 gentle zone-intent alignment + unverified idea damping on factual queries
-    const qText = String(query ?? '');
     const asksTheoryOrBoundary = /(?:强在|不如|优于|劣于|区别|差异|对比|条件边界|边界|反例|定理|收敛|原理|等价|证明|为什么|机理)/u.test(qText);
     const asksProjectTimeline = /(?:进度|时间线|里程碑|阶段|下一步|做过什么|推进|阻塞|日志|跑出来)/u.test(qText);
     const asksIdea = /(?:灵感|脑暴|idea|猜想|火花|点子|孵化)/iu.test(qText)
@@ -261,6 +267,7 @@ export function fuseTwoDimensional({
           : item.match ?? (recallTier === 'strong' ? 'strong' : 'related');
 
     const finalCanApply =
+      !item.historical &&
       item.publication !== 'candidate' &&
       Boolean(item.canApply) &&
       item.conditionMatch !== 'conflict' &&
@@ -300,13 +307,20 @@ export function fuseTwoDimensional({
     b.finalScore - a.finalScore ||
     a.id.localeCompare(b.id);
 
-  primary.sort(cmp);
+  const currentPrimary = primary.filter((s) => !s.historical || s.exactIdMatch).sort(cmp);
+  const historicalPrimary = primary.filter((s) => Boolean(s.historical) && !s.exactIdMatch).sort(cmp);
   candidatePrimary.sort(cmp);
   crossDomain.sort(cmp);
 
-  // Strict Cross-Domain Entity Isolation (Spec §3.2.2):
+  const shouldFoldHistorical = !isHistoricalQuery && historicalPrimary.length > 0;
+
+  // Strict Cross-Domain Entity Isolation (Spec §3.2.2) + Historical Folding (v1.0 hygiene M1):
   // Cross-domain entries are NEVER allowed into Top-3 when targetDomains is non-empty!
-  const inScopeOrdered = [...primary, ...candidatePrimary];
+  // On non-historical queries, retired historical entries always fold into historicalItems (never re-activated).
+  const inScopeOrdered = shouldFoldHistorical
+    ? [...currentPrimary, ...candidatePrimary]
+    : [...currentPrimary, ...historicalPrimary, ...candidatePrimary];
+  const foldedHistorical = shouldFoldHistorical ? historicalPrimary.slice(0, Math.min(5, limit)) : [];
   let ordered;
   if (targetDomains.size > 0 && crossDomain.length > 0) {
     if (inScopeOrdered.length >= topCutoff) {
@@ -320,16 +334,22 @@ export function fuseTwoDimensional({
   }
 
   const slicedItems = ordered.slice(0, limit);
+  const effectiveRecallTier = (shouldFoldHistorical && currentPrimary.length === 0 && candidatePrimary.length === 0)
+    ? (foldedHistorical.length > 0 ? 'weak' : 'zero')
+    : recallTier;
   const layers = {
     formalIds: slicedItems.filter((it) => it.memType !== 'idea' && !it.historical).map((it) => it.id),
     ideaIds: slicedItems.filter((it) => it.memType === 'idea').map((it) => it.id),
-    historicalIds: slicedItems.filter((it) => Boolean(it.historical)).map((it) => it.id),
+    historicalIds: shouldFoldHistorical
+      ? foldedHistorical.map((it) => it.id)
+      : slicedItems.filter((it) => Boolean(it.historical)).map((it) => it.id),
   };
 
   return {
-    recallTier,
+    recallTier: effectiveRecallTier,
     targetDomains: [...targetDomains],
     items: slicedItems,
+    historicalItems: foldedHistorical,
     layers,
     candidateItems: candidatePrimary.slice(0, Math.min(5, limit)),
     totalCandidates: ordered.length,

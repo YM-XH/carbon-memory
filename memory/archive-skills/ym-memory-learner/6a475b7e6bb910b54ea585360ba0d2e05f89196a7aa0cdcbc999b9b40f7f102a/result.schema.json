@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "YM-memory submit_learning_result schema (v1.0.0-beta.3 / ym-learner-prefix-v0.17-np2)",
+  "title": "YM-memory submit_learning_result schema (v1.0.0-beta.4 / ym-learner-prefix-v0.17-np2)",
   "type": "object",
   "properties": {
     "target_results": {

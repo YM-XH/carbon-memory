@@ -1,16 +1,16 @@
 {
   "schema": "ym-snapshot-v1",
-  "snapshotId": "snap-1798125997176-7e1f7f95a0c9",
+  "snapshotId": "snap-1798165204379-54808c0db672",
   "parentSnapshotIds": [
     "init"
   ],
-  "commitId": "commit-1798125997176-95265048f1e3",
+  "commitId": "commit-1798165204379-c348af5985d3",
   "requestId": "starter-init",
   "deviceId": "starter",
   "writerEpoch": 1,
   "changedHeads": {
     "verified": {
-      "core": "584294bd2f1d8a2eb139228566d0ef3d66976ca523b27a6831ce8dafdfd4f3c4",
+      "core": "35067a2ea2fb9cf0236e46b692d9db487d8260c787477a4ec3eeb0213cf1dcf4",
       "domain-concepts-and-methods": "49a3007b8ec8e4a1ec8ed026e7b806192bd41fa5fddf5c245d4d0b69b8475945",
       "domain-math-and-theory": "05fb16a064361ae1d07b60e45ed770543e27e4420b5e8f36c580b4fe98f3869f",
       "domain-performance-and-systems": "f811db79582f64c824e072ce12234368a2242cc14405cd52b6f5a8dd2dc40b69",
@@ -19,8 +19,8 @@
     },
     "candidate": {},
     "skills": {
-      "ym-memory-learner": "df899365caff109b57430e7176b49eb202724b55cfe9592342af28bbf2689f04"
+      "ym-memory-learner": "6a475b7e6bb910b54ea585360ba0d2e05f89196a7aa0cdcbc999b9b40f7f102a"
     }
   },
-  "createdAt": "2026-12-24T15:26:37.176Z"
+  "createdAt": "2026-12-25T02:20:04.379Z"
 }

@@ -315,6 +315,12 @@ export function handleRemember(ctx, args = {}) {
     delete nextProvenance.userMaintained;
   }
 
+  if (args.historical === true && form === 'cognition') {
+    const err = new Error('HISTORICAL_COGNITION_FORBIDDEN: 禁止将 core/domain/project 认知卡标记为 historical: true。');
+    err.code = 'HISTORICAL_COGNITION_FORBIDDEN';
+    throw err;
+  }
+
   const nextMeta = {
     ...baseMeta,
     form,
@@ -335,6 +341,7 @@ export function handleRemember(ctx, args = {}) {
     openQuestions: Array.isArray(args.openQuestions) ? args.openQuestions : (baseMeta.openQuestions ?? []),
     privacy: args.privacy ?? baseMeta.privacy ?? 'private',
     eventAt: args.eventAt ?? baseMeta.eventAt ?? todayIso,
+    historical: args.historical !== undefined ? Boolean(args.historical) : Boolean(baseMeta.historical),
     outcome: args.outcome !== undefined ? args.outcome : (baseMeta.outcome ?? null),
     currentStage: args.currentStage !== undefined ? args.currentStage : (baseMeta.currentStage ?? null),
     nextStep: args.nextStep !== undefined ? args.nextStep : (baseMeta.nextStep ?? null),

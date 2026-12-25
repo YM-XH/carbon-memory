@@ -10,9 +10,13 @@ import { enqueueDownstreamRecheck } from '../../governance/downstream-recheck.mj
 import {
   parseJson,
   VALID_ADJUDICATION_OUTCOMES,
-  validateFinalLearningContentSafety,
   validateSixElements,
 } from './constants.mjs';
+import {
+  finalizeFinalLearningEntry,
+  loadActiveDomainIdSet,
+  normalizeMembershipList,
+} from './entry-finalize-gate.mjs';
 import { verifyAdjudicationEvidence } from './evidence-materials.mjs';
 import {
   loadCanonicalEntryForUpdate,
@@ -370,60 +374,77 @@ export function adjudicateCases({
         const nextClaims = Array.isArray(op.claims)
           ? normalizeClaims(op.claims, existingRow?.verification ?? 'pending')
           : existingClaims;
-        const meta = normalizeSingleTrackMeta({
-          ...origMeta,
-          ...(op.form !== undefined ? { form: op.form } : {}),
-          ...(op.type !== undefined ? { type: op.type } : {}),
-          ...(op.cognitionKind !== undefined ? { cognitionKind: op.cognitionKind } : {}),
-          ...(op.knowledgeKind !== undefined ? { knowledgeKind: op.knowledgeKind } : {}),
-          ...(op.ruleKind !== undefined ? { ruleKind: op.ruleKind } : {}),
-          ...(op.strength !== undefined ? { strength: op.strength } : {}),
-          ...(op.principleScope !== undefined ? { principleScope: op.principleScope } : {}),
-          title: op.title ?? origMeta.title ?? existingRow?.title ?? tid,
-          purpose: op.purpose ?? origMeta.purpose ?? existingRow?.purpose ?? '',
-          ...(op.tags !== undefined ? { tags: op.tags } : {}),
-          ...(op.aliases !== undefined ? { aliases: op.aliases } : {}),
-          ...(op.applicability !== undefined ? { applicability: op.applicability } : {}),
-          ...(op.parameters !== undefined ? { parameters: op.parameters } : {}),
-          ...(op.memberships !== undefined ? { memberships: op.memberships } : {}),
-          ...(op.relations !== undefined ? { relations: op.relations } : {}),
-          ...(op.basis !== undefined ? { basis: op.basis } : {}),
-          ...(op.eventAt !== undefined ? { eventAt: op.eventAt } : {}),
-          ...(op.outcome !== undefined ? { outcome: op.outcome } : {}),
-          ...(op.zone !== undefined ? { zone: op.zone } : {}),
-          ...(op.track !== undefined ? { track: op.track } : {}),
-          ...(op.projectStatus !== undefined ? { projectStatus: op.projectStatus } : {}),
-          ...(op.timelineModule !== undefined ? { timelineModule: op.timelineModule } : {}),
-          ...(op.ideaStatus !== undefined ? { ideaStatus: op.ideaStatus } : {}),
-          privacy: op.privacy ?? origMeta.privacy ?? existingRow?.privacy ?? 'private',
-          ...(op.currentStage !== undefined ? { currentStage: op.currentStage } : {}),
-          ...(op.nextStep !== undefined ? { nextStep: op.nextStep } : {}),
-          userMaintained: keepProtected,
-          ...(op.selfKind !== undefined ? { selfKind: op.selfKind } : {}),
-          ...(op.craftKind !== undefined ? { craftKind: op.craftKind } : {}),
-          ...(op.openQuestions !== undefined ? { openQuestions: op.openQuestions } : {}),
-          ...(op.falsifiedReason !== undefined ? { falsifiedReason: op.falsifiedReason } : {}),
-          ...(op.historical !== undefined ? { historical: op.historical } : {}),
-          previous: existingRow?.version ?? null,
-          baseVersion: existingRow?.version ?? null,
-          provenance: {
-            ...prevProv,
-            ...(op.provenance ?? {}),
-            ...(nextUm ? { userMaintained: nextUm } : {}),
-            adjudicatedBy: isUserRuling ? 'user' : actor,
-            escalationId,
-            requestId: reqId,
-          },
-        }, { id: tid });
-
-        const safety = validateFinalLearningContentSafety(
-          op.content ?? loadedOrig.body ?? existingRow?.body ?? '',
-          nextClaims,
-          tid,
+        const adjBody = op.content ?? loadedOrig.body ?? existingRow?.body ?? '';
+        const activeDomainSet = op.memberships !== undefined ? loadActiveDomainIdSet(indexDb) : null;
+        const hadActiveDomains = Boolean(
+          activeDomainSet && normalizeMembershipList(origMeta?.memberships).some((m) => activeDomainSet.has(m.id)),
         );
-        if (!safety.ok) return { ...safety, escalationId, opId };
+        const finalizedAdj = finalizeFinalLearningEntry({
+          entryId: tid,
+          metaInput: {
+            ...origMeta,
+            ...(op.form !== undefined ? { form: op.form } : {}),
+            ...(op.type !== undefined ? { type: op.type } : {}),
+            ...(op.cognitionKind !== undefined ? { cognitionKind: op.cognitionKind } : {}),
+            ...(op.knowledgeKind !== undefined ? { knowledgeKind: op.knowledgeKind } : {}),
+            ...(op.ruleKind !== undefined ? { ruleKind: op.ruleKind } : {}),
+            ...(op.strength !== undefined ? { strength: op.strength } : {}),
+            ...(op.principleScope !== undefined ? { principleScope: op.principleScope } : {}),
+            title: op.title ?? origMeta.title ?? existingRow?.title ?? tid,
+            purpose: op.purpose ?? origMeta.purpose ?? existingRow?.purpose ?? '',
+            ...(op.tags !== undefined ? { tags: op.tags } : {}),
+            ...(op.aliases !== undefined ? { aliases: op.aliases } : {}),
+            ...(op.applicability !== undefined ? { applicability: op.applicability } : {}),
+            ...(op.parameters !== undefined ? { parameters: op.parameters } : {}),
+            ...(op.memberships !== undefined ? { memberships: op.memberships } : {}),
+            ...(op.relations !== undefined ? { relations: op.relations } : {}),
+            ...(op.basis !== undefined ? { basis: op.basis } : {}),
+            ...(op.eventAt !== undefined ? { eventAt: op.eventAt } : {}),
+            ...(op.outcome !== undefined ? { outcome: op.outcome } : {}),
+            ...(op.zone !== undefined ? { zone: op.zone } : {}),
+            ...(op.track !== undefined ? { track: op.track } : {}),
+            ...(op.projectStatus !== undefined ? { projectStatus: op.projectStatus } : {}),
+            ...(op.timelineModule !== undefined ? { timelineModule: op.timelineModule } : {}),
+            ...(op.ideaStatus !== undefined ? { ideaStatus: op.ideaStatus } : {}),
+            ...(op.currentStage !== undefined ? { currentStage: op.currentStage } : {}),
+            ...(op.nextStep !== undefined ? { nextStep: op.nextStep } : {}),
+            userMaintained: keepProtected,
+            ...(op.selfKind !== undefined ? { selfKind: op.selfKind } : {}),
+            ...(op.craftKind !== undefined ? { craftKind: op.craftKind } : {}),
+            ...(op.openQuestions !== undefined ? { openQuestions: op.openQuestions } : {}),
+            ...(op.falsifiedReason !== undefined ? { falsifiedReason: op.falsifiedReason } : {}),
+            ...(op.historical !== undefined ? { historical: op.historical } : {}),
+            previous: existingRow?.version ?? null,
+            baseVersion: existingRow?.version ?? null,
+            provenance: {
+              ...prevProv,
+              ...(op.provenance ?? {}),
+              ...(nextUm ? { userMaintained: nextUm } : {}),
+              adjudicatedBy: isUserRuling ? 'user' : actor,
+              escalationId,
+              requestId: reqId,
+            },
+          },
+          body: adjBody,
+          claims: nextClaims,
+          indexDb,
+          policy,
+          existingPrivacy: existingRow ? (origMeta?.privacy ?? existingRow.privacy ?? 'private') : null,
+          prevRefs: [
+            ...(Array.isArray(origMeta?.basis) ? origMeta.basis : []),
+            ...(Array.isArray(existingClaims) ? existingClaims.flatMap((c) => (Array.isArray(c?.evidenceRefs) ? c.evidenceRefs : [])) : []),
+          ],
+          requestedPrivacy: op.privacy ?? null,
+          isUserRuling,
+          enforceKnowledgeGuards: true,
+          rawOpMemberships: op.memberships,
+          validateExplicitDomains: op.memberships !== undefined,
+          hadActiveDomains,
+          activeDomainSet,
+        });
+        if (!finalizedAdj.ok) return { ...finalizedAdj, escalationId, opId };
 
-        const rendered = renderCanonicalMarkdown(meta, op.content ?? loadedOrig.body ?? existingRow?.body ?? '', { claims: nextClaims });
+        const rendered = renderCanonicalMarkdown(finalizedAdj.meta, adjBody, { claims: nextClaims });
         snapshotOps.push({ kind: 'verified', id: tid, content: rendered.content });
         snapshotOps.push({ kind: 'delete_candidate', id: tid });
         appliedVersions[tid] = rendered.version;

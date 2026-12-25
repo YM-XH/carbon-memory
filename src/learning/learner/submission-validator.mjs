@@ -1,9 +1,9 @@
 import { EXPERIENCE_OUTCOMES, RELATION_SPECS, RELATION_TYPES } from '../../domain/types.mjs';
 
-export const VALID_OUTCOMES = new Set(['contributed', 'no_change', 'insufficient_evidence']);
-export const VALID_ACTIONS = new Set(['create', 'revise', 'patch_revise', 'reinforce', 'discard', 'alias_backfill', 'stage_draft']);
-export const VALID_PATCH_OPS = new Set(['append_section', 'insert_under_heading', 'replace_section', 'delete_section', 'replace_lead']);
-export const BARE_SHORT_REF_RE = /^(?:U\d+_)?[MCFNP]\d+$/;
+const VALID_OUTCOMES = new Set(['contributed', 'no_change', 'insufficient_evidence']);
+const VALID_ACTIONS = new Set(['create', 'revise', 'patch_revise', 'reinforce', 'discard', 'alias_backfill', 'stage_draft']);
+const VALID_PATCH_OPS = new Set(['append_section', 'insert_under_heading', 'replace_section', 'delete_section', 'replace_lead']);
+const BARE_SHORT_REF_RE = /^(?:U\d+_)?[MCFNP]\d+$/;
 
 // Pre-commit structural validator returning actionable field-level error diagnostics (Eval §3.1 & §4 P2-4)
 export function validateLearnerSubmission(submission, { lockedTargets = [], deliveredRefs = new Map() } = {}) {

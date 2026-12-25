@@ -179,6 +179,7 @@ export function handleSearch(ctx, args = {}) {
 
   const formattedItems = res.items.map(formatItem);
   const budgetedItems = applySearchTokenBudget(formattedItems);
+  const formattedHistorical = (res.historicalItems ?? []).map(formatItem);
   const shownKeys = new Set(budgetedItems.items.map((x) => `${x.id}:${x.version}`));
   const extraCandidates = prioritizePublished
     ? (res.candidateItems ?? [])
@@ -208,6 +209,7 @@ export function handleSearch(ctx, args = {}) {
     feedbackEpoch: res.feedbackEpoch,
     recallTier: res.recallTier,
     items: budgetedItems.items,
+    ...(formattedHistorical.length ? { historicalItems: formattedHistorical } : {}),
     layers: res.layers ?? { formalIds: [], ideaIds: [], historicalIds: [] },
     ...(extraCandidates.length ? { candidates: extraCandidates } : {}),
     ...(budgetedCorpus.items.length ? { corpusItems: budgetedCorpus.items } : {}),

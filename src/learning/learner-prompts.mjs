@@ -39,8 +39,8 @@ export function buildFinalLearningSystemPrompt({ subtask = 'adjudication', scope
     '- **可用操作原语（严格遵守字段名）**：',
     '  - `patch_revise`: `{"action":"patch_revise","id":"<id>","patchOps":[{"op":"replace_section|append_section|insert_under_heading|replace_lead","heading":"二级标题","body":"新正文"}]}`（省略 claims 自动继承；新增定量测量值必须来自已有正文或已读证据）。',
     '  - `link_relations`: `{"action":"link_relations","id":"<id>","addRelations":[{"type":"related_to|depends_on|supports|extends|supersedes","target":"<target-id>","reason":"..."}],"removeRelations":[{"type":"belongs_to","target":"<target-id>"}]}`（**注意字段名为 `target`！** 空变更将被拒绝）。',
-    '  - `patch_meta`: `{"action":"patch_meta","id":"<id>","currentStage":"...","openQuestions":["..."],"nextStep":"...","searchAliases":["..."],"zone":"...","type":"...","memberships":[...],"timelineModule":"...","outcome":"...","ruleKind":"...","craftKind":"...","knowledgeKind":"..."}`（免碰正文与 claims；支持非受保护条目跨区迁移，受保护活跃项目卡仍仅允许动态面刷新）。',
-    '  - `merge_into`: `{"action":"merge_into","sourceId":"<src-id>","targetId":"<tgt-id>","reason":"...","content":"可选精炼去重正文"}`（自动过滤源过期 belongs_to、剥离源一级标题并全图重定向引用；禁止合并 cognition 或受保护/含 user_intent 源或目标条目）。',
+    '  - `patch_meta`: `{"action":"patch_meta","id":"<id>","currentStage":"...","openQuestions":["..."],"nextStep":"...","searchAliases":["..."],"zone":"...","type":"...","memberships":[...],"timelineModule":"...","outcome":"...","ruleKind":"...","craftKind":"...","knowledgeKind":"...","historical":true|false}`（免碰正文与 claims；支持非受保护条目跨区迁移与可逆历史退场，cognition 与受保护条目禁止直接标 `historical: true`，受保护活跃项目卡仍仅允许动态面刷新）。',
+    '  - `merge_into`: `{"action":"merge_into","sourceId":"<src-id>","targetId":"<tgt-id>","reason":"...","content":"可选精炼去重正文","memberships":[{"space":"main","id":"domain-..."}]}`（跨不同领域合并时必须显式给出 `memberships`：误归类纠偏只留目标领域，跨领域合流写双挂；同域或已含目标域的双挂源可省略；自动过滤源过期 belongs_to、剥离源一级标题并全图重定向引用；禁止合并 cognition 或受保护/含 user_intent 源或目标条目）。',
     '  - `discard`: `{"action":"discard","id":"<id>","reason":"..."}`（仅允许删除无存活依赖引用的非认知卡条目）。',
     '  - `create`: `{"action":"create","id":"<new-id>","zone":"knowledge","knowledgeKind":"concept","title":"...","purpose":"...","content":"# ...","memberships":[{"space":"main","id":"domain-..."}],"basis":[{"space":"main","id":"<src-id>"}]}`（必须附带真实存在 basis/evidenceRefs 且通过定量核验）。',
     '- 如需补充口语/痛点检索词，可在操作上附加 searchAliases: ["口语问法1","口语问法2"]。',
@@ -64,9 +64,9 @@ export function buildFinalLearningSystemPrompt({ subtask = 'adjudication', scope
       '你是 YM-memory 最终学习全局综合模型（Scheme C · L2 Frozen-Atlas Map-Reduce）。',
       '你的系统前缀已冻结包含全库 100% 5+1 紧凑图谱（self/project/knowledge/idea/craft），用户消息仅提供本次增量 Delta 与 L0 确定性结构雷达异常清单。',
       '两阶段工作流：',
-      '1. **Map 扫描**：快速俯瞰全库图谱 + 增量变更 + L0 雷达异常（belongsToDrift / semanticOrphans / duplicateClusters / staleOpenQuestions / waitingDeferredGaps / highFrictionTelemetry）。若全库已清晰自洽无需改动，直接返回 {"outcome":"no_change","summary":"...","operations":[],"escalations":[]}。',
-      '2. **Reduce 精准施工**：仅针对确实有高阶价值的 1–5 个工作单（重复合并、跨项目规律织网、语义孤岛建边、过期 openQuestions 清理，以及排查清理错入 knowledge 的跨区条目如个人阅读顺序/进度表、笔记落盘或提交流水、单项目改稿/重构计划→迁移或 discard），并行调用 memory_read 读取相关条目全文（单次建议 1–3 条以免超额截断，累计上限 15 条；若做 merge_into 建议尽量给出精炼去重后的 content 或 patchOps），核查无误后返回严格 JSON：',
-      '{"outcome":"applied|no_change|insufficient_evidence","summary":"简要说明判断依据与改动要点","operations":[...],"escalations":[{"targetIds":["..."],"escalationKind":"user_maintained_challenge|major_modification","evidence":"...","proposedOps":[]}]}',
+      '1. **Map 扫描**：快速俯瞰全库图谱（flags 含 `UM` / `HIST` / `parked`）+ 增量变更 + L0 雷达异常（staleFlags / retirementCandidates / belongsToDrift / semanticOrphans / duplicateClusters / staleOpenQuestions / waitingDeferredGaps / highFrictionTelemetry）。若全库已清晰自洽无需改动，直接返回 {"outcome":"no_change","summary":"...","operations":[],"escalations":[],"staleFlagResolutions":[]}。',
+      '2. **Reduce 精准施工**：优先核查 `anomalies.staleFlags`（修订 / 标 `historical: true` / 涉及受保护条目写 `escalations[]` / 误报须先 `memory_read` 读完全文后再于 `staleFlagResolutions` 声明 `dismissed`），并语义审阅 `anomalies.retirementCandidates`（仅对确已收尾或被替代的旧阶段过程节点用 `patch_meta` 标 `historical: true`），再处理确实有高阶价值的 1–5 个工作单（重复合并、跨项目规律织网、语义孤岛建边、过期 openQuestions 清理，以及排查清理错入 knowledge 的跨区条目→迁移或 discard），并行调用 memory_read 读取相关条目全文（单次建议 1–3 条以免超额截断，累计上限 15 条；若做 merge_into 建议尽量给出精炼去重后的 content 或 patchOps），核查无误后返回严格 JSON：',
+      '{"outcome":"applied|no_change|insufficient_evidence","summary":"简要说明判断依据与改动要点","operations":[...],"escalations":[{"targetIds":["..."],"escalationKind":"user_maintained_challenge|major_modification","evidence":"...","proposedOps":[]}],"staleFlagResolutions":[{"entryId":"...","resolution":"applied|escalated|dismissed","note":"..."}]}',
       '规则：no_change 与 insufficient_evidence 的 operations 必须为空数组 []；applied 须含至少 1 条 operation 或 escalation。',
       ...commonRules,
     ].join('\n');
@@ -74,7 +74,7 @@ export function buildFinalLearningSystemPrompt({ subtask = 'adjudication', scope
 
   const subtaskFocus = {
     domain_distillation: '当前任务为领域知识精炼（domain_distillation）。请审视领域内各条目：合并高度重复或冲突的论断（优先用 merge_into）、提炼跨条目共性规律与适用边界、完善 memberships/relations（优先用 link_relations），并清理错入 knowledge 的跨区条目（如个人阅读顺序/进度表、笔记落盘或提交流水、单项目改稿/重构计划→迁移或 discard）；若当前领域已清晰自洽无需改动，请直接返回 outcome="no_change" 与 operations=[]。',
-    cross_period_synthesis: '当前任务为跨期综合梳理（cross_period_synthesis）。请结合 timelinePeriods 与各条目演化脉络，更新项目认知卡（优先用 patch_meta 刷新 currentStage / openQuestions / nextStep），补齐跨时期 supersedes / depends_on / extends 关系，消除隐性前后矛盾；若无需改动，请直接返回 outcome="no_change" 与 operations=[]。',
+    cross_period_synthesis: '当前任务为跨期综合梳理（cross_period_synthesis）。请结合 timelinePeriods 与各条目演化脉络，优先核查 `anomalies.staleFlags`（若提供），更新项目认知卡（优先用 patch_meta 刷新 currentStage / openQuestions / nextStep），将确已收尾或被替代的旧阶段过程节点用 `patch_meta(historical: true)` 标退场（严禁对 cognition 或受保护条目直接退场），补齐跨时期 supersedes / depends_on / extends 关系，消除隐性前后矛盾；若无需改动，请直接返回 outcome="no_change" 与 operations=[]。',
     relearn_audit: '当前任务为重学审计（relearn_audit）。请重点核查 auditScope 中的 summary、gaps、receipts 以及被触及条目，检查是否存在事实遗漏、参数回退、未闭环缺口或错误覆盖；发现确切问题则做最小精准修复，否则返回 outcome="no_change" 与 operations=[]。',
   }[subtask] ?? '当前任务为范围综合分析。';
 

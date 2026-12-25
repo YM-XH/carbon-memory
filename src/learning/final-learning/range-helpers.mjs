@@ -23,7 +23,7 @@ export function unionByJson(a, b) {
   return out;
 }
 
-export function dedupMemberships(mems) {
+function dedupMemberships(mems) {
   const seen = new Set();
   const out = [];
   for (const m of Array.isArray(mems) ? mems : []) {
@@ -80,7 +80,15 @@ export function dedupRelations(rels) {
   return out;
 }
 
-export function rewriteDocReferences({ id, meta, claims, redirectMap, targetFinalVersions, deferTargetVersion = false, finalTargets = null }) {
+export function hasExactSpanRef(ref) {
+  if (!ref || typeof ref !== 'object') return false;
+  if (ref.start != null || ref.end != null) return true;
+  if (ref.range && typeof ref.range === 'object' && (ref.range.start != null || ref.range.end != null)) return true;
+  if (typeof ref.part === 'string' && ref.part.trim() && ref.part.trim() !== 'body') return true;
+  return false;
+}
+
+export function rewriteDocReferences({ id, meta, claims, redirectMap, targetFinalVersions, sourceOrigVersions = null, deferTargetVersion = false, finalTargets = null }) {
   let changed = false;
   let claimsChanged = false;
   const appliedRedirects = [];
@@ -128,6 +136,16 @@ export function rewriteDocReferences({ id, meta, claims, redirectMap, targetFina
       }
       rwBasisRaw.push(b);
     } else if (typeof b === 'object' && (b.space || 'main') === 'main' && b.id && redirectMap.has(b.id)) {
+      if (hasExactSpanRef(b)) {
+        const pinnedVer = b.version || sourceOrigVersions?.get(b.id) || null;
+        if (!b.version && pinnedVer) {
+          changed = true;
+          rwBasisRaw.push({ ...b, space: 'main', id: b.id, version: pinnedVer });
+        } else {
+          rwBasisRaw.push(b);
+        }
+        continue;
+      }
       const mapped = redirectMap.get(b.id);
       changed = true;
       recordRedirect(b.id, mapped);
@@ -189,6 +207,16 @@ export function rewriteDocReferences({ id, meta, claims, redirectMap, targetFina
       const norm = normalizeEvidenceRef(rawRef);
       const rawId = norm?.id ? String(norm.id).split('@')[0].trim() : '';
       if (norm?.space === 'main' && rawId && redirectMap.has(rawId)) {
+        if (hasExactSpanRef(rawRef)) {
+          const pinnedVer = rawRef.version || sourceOrigVersions?.get(rawId) || null;
+          if (!rawRef.version && pinnedVer) {
+            thisClaimChanged = true;
+            nextRefsRaw.push({ ...rawRef, space: 'main', id: rawId, version: pinnedVer });
+          } else {
+            nextRefsRaw.push(rawRef);
+          }
+          continue;
+        }
         const mapped = redirectMap.get(rawId);
         thisClaimChanged = true;
         recordRedirect(rawId, mapped);

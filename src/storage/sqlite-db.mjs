@@ -173,6 +173,12 @@ const EXTRA_STATE_TABLE_COLUMNS = {
   task_refs: [
     ['delivered_at', 'INTEGER'],
   ],
+  retrieval_feedback: [
+    ['entry_id', 'TEXT'],
+    ['status', "TEXT NOT NULL DEFAULT 'open'"],
+    ['resolved_at', 'INTEGER'],
+    ['resolved_by', 'TEXT'],
+  ],
 };
 
 export function ensureCorpusProgressColumns(db) {
@@ -195,6 +201,7 @@ export function ensureV016StateSchema(db) {
       }
     }
   }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_retrieval_feedback_stale ON retrieval_feedback(issue, status, entry_id);');
   db.exec(`
     CREATE TABLE IF NOT EXISTS learning_receipts (
       receipt_id TEXT PRIMARY KEY,

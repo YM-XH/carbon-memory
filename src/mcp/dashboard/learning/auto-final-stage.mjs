@@ -8,6 +8,7 @@ import { readCredentialAsync } from '../../../platform/win-powershell.mjs';
 import { buildLearnerToolSchemas } from '../../../contracts/schemas.mjs';
 import { WorkHandlers } from '../../work-handlers.mjs';
 import { exportFinalLearningPack, settleFinalLearningPack } from '../../../learning/final-learning.mjs';
+import { REPAIRABLE_FINAL_ERRORS } from '../../../learning/final-learning/constants.mjs';
 import { drainPendingDownstreamRechecks } from '../../../governance/downstream-recheck.mjs';
 import { getDashCtx, sanitizeError } from '../shared.mjs';
 import {
@@ -18,35 +19,6 @@ import {
 // Automatic Final Learning Stage (R2 + R3 + F05 + F10):
 // Exports adjudication OR range pack with full-field dataAccess check -> bounded read-only re-verification tool loop
 // -> settles through unified settleFinalLearningPack with verified evidence & deliveredEvidenceKeys!
-export const REPAIRABLE_FINAL_ERRORS = new Set([
-  'INVALID_FINAL_LEARNING_JSON',
-  'INVALID_PACK_SUBMISSION',
-  'INVALID_RANGE_SUBMISSION',
-  'CONTRADICTORY_RANGE_SUBMISSION',
-  'RANGE_APPLIED_WITHOUT_OPERATIONS',
-  'INVALID_LATEX_OR_CONTROL_CHAR',
-  'PATCH_REVISE_FAILED',
-  'REVISION_STRUCTURED_INCONSISTENCY',
-  'SHRINKAGE_GUARD_TRIGGERED',
-  'HEADING_LOSS_GUARD_TRIGGERED',
-  'EVENT_AT_REWIND_BLOCKED',
-  'SILENT_CLAIMS_WIPE_BLOCKED',
-  'ORPHANED_BASIS_ON_DISCARD',
-  'COGNITION_DISCARD_FORBIDDEN',
-  'RELATION_TARGET_NOT_FOUND',
-  'INVALID_RELATION_PAYLOAD',
-  'EMPTY_RELATION_OP',
-  'CANNOT_MERGE_PROTECTED_SOURCE',
-  'CREATE_MISSING_BASIS',
-  'FACT_CONTRADICTION',
-  'FACT_INSUFFICIENT_EVIDENCE',
-  'MISSING_SIX_ELEMENTS',
-  'MISSING_OP_TARGET_ID',
-  'OP_TARGET_OUT_OF_SCOPE',
-  'UNREFERENCED_OPERATIONS',
-  'INVALID_ADJUDICATION_OUTCOME',
-  'APPLIED_OPS_MISMATCH',
-]);
 
 export async function runAutomaticFinalLearningStage({
   root,
@@ -215,6 +187,7 @@ export async function runAutomaticFinalLearningStage({
         return n === 'memory_catalog' || n === 'memory_search' || n === 'memory_read';
       });
     const deliveredEvidenceKeys = new Set();
+    const deliveredBodyRanges = new Map();
     const systemPrompt = buildFinalLearningSystemPrompt({ subtask, scope: pack.scope });
     // Scheme C: Byte-0 frozen full-vault 5+1 atlas goes into messages[0] so Gemini 95% prefix cache hits across all turns!
     const messages = subtask === 'vault_atlas_synthesis'
@@ -379,6 +352,7 @@ export async function runAutomaticFinalLearningStage({
             targetCount: pack.targetCount ?? 0,
             summary: summaryText.slice(0, 500),
             repairAttempts,
+            ...(settled.coverageSummary ? { coverageSummary: settled.coverageSummary } : {}),
           },
         });
         return {
@@ -397,6 +371,7 @@ export async function runAutomaticFinalLearningStage({
           adjudications: settled.adjudications ?? [],
           summary: summaryText,
           repairAttempts,
+          ...(settled.coverageSummary ? { coverageSummary: settled.coverageSummary } : {}),
           staleCases: exported.staleCases ?? [],
         };
       }
@@ -431,6 +406,7 @@ export async function runAutomaticFinalLearningStage({
           readEntryIdsSeen,
           dataAccessMaterials,
           deliveredEvidenceKeys,
+          deliveredBodyRanges,
         }));
       }
     }

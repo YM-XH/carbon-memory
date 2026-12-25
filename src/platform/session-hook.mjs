@@ -19,7 +19,7 @@ const USAGE_HEADER = [
   '自主查阅：浏览目录与关系用 memory_catalog，检索用 memory_search（正式记忆不足时可直查 source="corpus"），精确阅读用 memory_read（含 section="task_context" 与 provenance/history）。',
   '安全使用五维度：核对相关性、适用条件、时间有效性、证据与待决争议（pendingEscalations）、用户意愿；已停用或存在冲突（conditionMatch="conflict" / canApply=false）的条目不得直接沿用。',
   '写入边界：memory_remember（action: create/update/deactivate/release_protection）与 memory_feedback（纠正/停用）仅在用户明确要求维护或纠错记忆时按指定范围即时执行；日常对话中的知识、经验与项目进展由后台增量学习自动吸收，工作模型无需主动记账或生成会话总结。',
-  '检索漏召回或偏题时可调用 memory_retrieval_feedback（不修改正式认知）。',
+  '检索漏召回或偏题时可调用 memory_retrieval_feedback；工作中发现记忆或项目卡明显过时与现状脱节时，允许静默调用 memory_retrieval_feedback(issue="stale", id="<条目ID>", detail="<脱节依据>") 举旗留痕供最终学习核查（不改正式库、不封禁条目）。',
 ].join('\n\n');
 
 function stripSourceSection(body) {

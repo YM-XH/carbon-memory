@@ -3,6 +3,7 @@ import {
   buildMaterialCheckItem,
   checkItemDataAccess,
   filterCatalogByProfile,
+  filterSearchResultForProfile,
   hydratePreknowledgeBackingEvidence,
   loadCorpusUserMessagesFromDisk,
   lookupEntryPrivacy,
@@ -76,34 +77,14 @@ export function executeLearnerReadTool({
     if (unit.comparisonIncomplete) {
       unit.supplementarySearchDone = true;
     }
-    if (profile && Array.isArray(res?.items)) {
-      const allowedItems = [];
-      let omittedUnauthorized = 0;
-      for (const it of res.items) {
-        const meta = (it.privacy && Array.isArray(it.tags))
-          ? { privacy: it.privacy, tags: it.tags }
-          : ((it.space ?? 'main') !== 'corpus' && it.id ? lookupEntryPrivacy(indexDb, it.id, it.space ?? 'main') : { privacy: it.privacy ?? null, tags: it.tags ?? [] });
-        const itMat = buildMaterialCheckItem({
-          id: `search:${it.space ?? 'main'}:${it.id}`,
-          text: `${it.title ?? ''}\n${it.snippet ?? ''}`,
-          privacy: meta.privacy,
-          sensitivity: it.sensitivity ?? null,
-          tags: meta.tags,
-          policy,
-        });
-        const chk = checkItemDataAccess(profile, itMat, { policy, recipient });
-        if (!chk.ok) {
-          omittedUnauthorized++;
-          continue;
-        }
-        outboundMaterials?.push(itMat);
-        allowedItems.push(it);
-      }
-      return {
-        ...res,
-        items: allowedItems,
-        ...(omittedUnauthorized > 0 ? { omittedUnauthorized } : {}),
-      };
+    if (profile) {
+      return filterSearchResultForProfile(res, {
+        indexDb,
+        profile,
+        policy,
+        recipient,
+        outboundMaterials,
+      });
     }
     return res;
   }

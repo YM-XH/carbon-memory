@@ -49,27 +49,109 @@ export function handleFeedback(ctx, args = {}) {
   });
 }
 
-// 6. memory_retrieval_feedback (Spec §3.3.6)
+// 6. memory_retrieval_feedback (Spec §3.3.6 & v1.0 hygiene M2)
 export function handleRetrievalFeedback(ctx, args = {}) {
   const validIssues = new Set(['irrelevant', 'missing', 'poor_excerpt', 'wrong_scope', 'stale', 'helpful']);
   if (!validIssues.has(args.issue)) {
     throw new Error(`Invalid retrieval feedback issue: '${args.issue}'`);
   }
+  const cleanTask = typeof args.task === 'string' ? args.task.trim() : '';
+  const cleanDetail = typeof args.detail === 'string' ? args.detail.trim() : '';
+  if (!cleanTask) throw new Error('memory_retrieval_feedback requires non-empty task.');
+  if (!cleanDetail) throw new Error('memory_retrieval_feedback requires non-empty detail.');
+
+  const resolvedRef = args.ref ? ctx.session?.resolveRef(args.task, args.ref) : null;
+  const entryId = (typeof args.id === 'string' && args.id.trim())
+    ? args.id.trim()
+    : (resolvedRef?.id ?? null);
   const now = Date.now();
+
+  // Lightweight silent stale flag (never writes observation_events, never mutates entries, never promotes aliases)
+  if (args.issue === 'stale') {
+    if (!entryId) {
+      const err = new Error('memory_retrieval_feedback(issue="stale") requires id or a resolvable ref.');
+      err.code = 'STALE_FLAG_TARGET_REQUIRED';
+      throw err;
+    }
+    const targetRow = ctx.indexDb
+      ?.prepare("SELECT id FROM entries WHERE space = 'main' AND id = ? AND lifecycle = 'active' LIMIT 1")
+      .get(entryId);
+    if (!targetRow) {
+      const err = new Error(`Target entry '${entryId}' not found or inactive.`);
+      err.code = 'STALE_FLAG_TARGET_NOT_FOUND';
+      throw err;
+    }
+    const cleanLookupId = typeof args.lookupId === 'string' ? args.lookupId.trim() : '';
+    const existing = ctx.stateDb
+      .prepare("SELECT id, detail, lookup_id, created_at FROM retrieval_feedback WHERE issue = 'stale' AND status = 'open' AND entry_id = ? ORDER BY id DESC LIMIT 1")
+      .get(entryId);
+    if (existing) {
+      const prevDetail = String(existing.detail ?? '').trim();
+      if (prevDetail.includes(cleanDetail)) {
+        return {
+          recorded: true,
+          deduplicated: true,
+          id: Number(existing.id),
+          entryId,
+          issue: 'stale',
+          status: 'open',
+          queuedForAlias: false,
+        };
+      }
+      const combined = `${prevDetail}\n---\n${cleanDetail}`;
+      if (combined.length <= 2000) {
+        const nextCreatedAt = Math.max(now, Number(existing.created_at ?? 0) + 1);
+        ctx.stateDb.prepare(`
+          UPDATE retrieval_feedback
+          SET detail = ?,
+              task_id = ?,
+              lookup_id = CASE WHEN ? != '' THEN ? ELSE lookup_id END,
+              created_at = ?
+          WHERE id = ?
+        `).run(combined, cleanTask, cleanLookupId, cleanLookupId, nextCreatedAt, existing.id);
+        return {
+          recorded: true,
+          deduplicated: true,
+          id: Number(existing.id),
+          entryId,
+          issue: 'stale',
+          status: 'open',
+          queuedForAlias: false,
+        };
+      }
+    }
+    const res = ctx.stateDb.prepare(`
+      INSERT INTO retrieval_feedback (task_id, lookup_id, short_ref, entry_id, query_text, issue, detail, status, promoted_to_aliases, created_at)
+      VALUES (?, ?, ?, ?, ?, 'stale', ?, 'open', 0, ?)
+    `).run(cleanTask, cleanLookupId, args.ref ?? null, entryId, args.query ?? null, cleanDetail.slice(0, 2000), now);
+    return {
+      recorded: true,
+      deduplicated: false,
+      id: Number(res.lastInsertRowid),
+      entryId,
+      issue: 'stale',
+      status: 'open',
+      queuedForAlias: false,
+    };
+  }
+
+  const cleanLookupId = typeof args.lookupId === 'string' ? args.lookupId.trim() : '';
+  if (!cleanLookupId) {
+    throw new Error(`memory_retrieval_feedback(issue="${args.issue}") requires non-empty lookupId.`);
+  }
   const res = ctx.stateDb.prepare(`
-    INSERT INTO retrieval_feedback (task_id, lookup_id, short_ref, query_text, issue, detail, promoted_to_aliases, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, 0, ?)
-  `).run(args.task, args.lookupId, args.ref ?? null, args.query ?? null, args.issue, args.detail, now);
+    INSERT INTO retrieval_feedback (task_id, lookup_id, short_ref, entry_id, query_text, issue, detail, status, promoted_to_aliases, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, 'open', 0, ?)
+  `).run(cleanTask, cleanLookupId, args.ref ?? null, entryId ?? null, args.query ?? null, args.issue, cleanDetail, now);
 
   let queuedForAlias = false;
   if (args.issue === 'missing' && args.ref && args.query) {
-    const resolved = ctx.session?.resolveRef(args.task, args.ref);
-    const entryId = resolved?.id ?? args.ref;
+    const aliasEntryId = resolvedRef?.id ?? args.ref;
     queueAliasPromotion(ctx.root, {
-      entryId,
+      entryId: aliasEntryId,
       query: args.query,
-      lookupId: args.lookupId,
-      detail: args.detail,
+      lookupId: cleanLookupId,
+      detail: cleanDetail,
       now,
       host: ctx.host,
       runtimeDir: ctx.runtimeDir,

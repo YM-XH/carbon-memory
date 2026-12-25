@@ -169,3 +169,127 @@ export function filterCatalogByProfile(res, indexDb, profile, { policy = null, r
   }
   return out;
 }
+
+export function filterSearchResultForProfile(
+  rawSrch,
+  { indexDb, profile, policy = null, recipient = 'learner', outboundMaterials = null } = {},
+) {
+  if (!profile || !rawSrch || typeof rawSrch !== 'object') return rawSrch;
+  let omittedUnauthorized = 0;
+
+  const authorizeItem = (it, defaultSpace = 'main') => {
+    if (!it || typeof it !== 'object') return false;
+    const space = it.space ?? defaultSpace;
+    let privacy;
+    let tags = [];
+    let text;
+    if (space === 'corpus') {
+      privacy = policy?.privacy?.defaultCorpusPrivacy ?? 'private';
+      tags = [];
+      text = `${it.title ?? ''}\n${it.snippet ?? ''}\n${it.projectName ?? ''}`;
+    } else {
+      const meta = (it.privacy && Array.isArray(it.tags))
+        ? { privacy: it.privacy, tags: it.tags }
+        : (it.id ? lookupEntryPrivacy(indexDb, it.id, space) : { privacy: it.privacy ?? 'private', tags: [] });
+      privacy = meta.privacy;
+      tags = meta.tags;
+      text = `${it.title ?? ''}\n${it.snippet ?? ''}`;
+    }
+    const mat = buildMaterialCheckItem({
+      id: `search:${space}:${it.id ?? ''}`,
+      text,
+      privacy,
+      sensitivity: it.sensitivity ?? null,
+      tags,
+      policy,
+    });
+    const chk = checkItemDataAccess(profile, mat, { policy, recipient });
+    if (!chk.ok) {
+      omittedUnauthorized += 1;
+      return false;
+    }
+    outboundMaterials?.push(mat);
+    return true;
+  };
+
+  const filterList = (list, defaultSpace = 'main') =>
+    Array.isArray(list) ? list.filter((it) => authorizeItem(it, defaultSpace)) : undefined;
+
+  const filterLayers = (layers, allowedItems, allowedHistorical) => {
+    if (!layers || typeof layers !== 'object') return layers;
+    const allowedItemIds = new Set((allowedItems ?? []).map((x) => x.id));
+    const allowedHistIds = new Set((allowedHistorical ?? []).map((x) => x.id));
+    const combinedHistIds = new Set([...allowedHistIds, ...(allowedItems ?? []).filter((x) => x.historical).map((x) => x.id)]);
+    return {
+      ...layers,
+      formalIds: Array.isArray(layers.formalIds) ? layers.formalIds.filter((id) => allowedItemIds.has(id)) : [],
+      ideaIds: Array.isArray(layers.ideaIds) ? layers.ideaIds.filter((id) => allowedItemIds.has(id)) : [],
+      historicalIds: Array.isArray(layers.historicalIds) ? layers.historicalIds.filter((id) => combinedHistIds.has(id)) : [],
+    };
+  };
+
+  const out = { ...rawSrch };
+  if (Array.isArray(rawSrch.items)) out.items = filterList(rawSrch.items, 'main');
+  if (Array.isArray(rawSrch.historicalItems)) {
+    const filteredHist = filterList(rawSrch.historicalItems, 'main');
+    if (filteredHist.length > 0) out.historicalItems = filteredHist;
+    else delete out.historicalItems;
+  }
+  if (Array.isArray(rawSrch.candidates)) {
+    const filteredCands = filterList(rawSrch.candidates, 'main');
+    if (filteredCands.length > 0) out.candidates = filteredCands;
+    else delete out.candidates;
+  }
+  if (Array.isArray(rawSrch.corpusItems)) {
+    const filteredCorpus = filterList(rawSrch.corpusItems, 'corpus');
+    if (filteredCorpus.length > 0) out.corpusItems = filteredCorpus;
+    else delete out.corpusItems;
+  }
+  if (Array.isArray(rawSrch.coldFallbackItems)) {
+    const filteredCold = filterList(rawSrch.coldFallbackItems, 'corpus');
+    if (filteredCold.length > 0) {
+      out.coldFallbackItems = filteredCold;
+    } else {
+      delete out.coldFallbackItems;
+      delete out.coldFallbackHint;
+    }
+  }
+  if (rawSrch.layers) {
+    out.layers = filterLayers(rawSrch.layers, out.items, out.historicalItems);
+  }
+  if (rawSrch.results && typeof rawSrch.results === 'object' && !Array.isArray(rawSrch.results)) {
+    const nextResults = {};
+    for (const [k, group] of Object.entries(rawSrch.results)) {
+      if (!group || typeof group !== 'object') {
+        nextResults[k] = group;
+        continue;
+      }
+      const gOut = { ...group };
+      if (Array.isArray(group.items)) gOut.items = filterList(group.items, 'main');
+      if (Array.isArray(group.historicalItems)) {
+        const gHist = filterList(group.historicalItems, 'main');
+        if (gHist.length > 0) gOut.historicalItems = gHist;
+        else delete gOut.historicalItems;
+      }
+      nextResults[k] = gOut;
+    }
+    out.results = nextResults;
+  }
+  if (Array.isArray(rawSrch.merged)) {
+    out.merged = rawSrch.merged.map((m) => {
+      if (!m || typeof m !== 'object') return m;
+      const mOut = { ...m };
+      if (Array.isArray(m.items)) mOut.items = filterList(m.items, 'main');
+      if (Array.isArray(m.historicalItems)) {
+        const mHist = filterList(m.historicalItems, 'main');
+        if (mHist.length > 0) mOut.historicalItems = mHist;
+        else delete mOut.historicalItems;
+      }
+      return mOut;
+    });
+  }
+  if (omittedUnauthorized > 0) {
+    out.omittedUnauthorized = (Number(rawSrch.omittedUnauthorized) || 0) + omittedUnauthorized;
+  }
+  return out;
+}

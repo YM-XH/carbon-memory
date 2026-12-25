@@ -124,17 +124,6 @@ export function normalizeBodyForDiff(text) {
     .toLowerCase();
 }
 
-export function isoWeekKey(dateStr) {
-  if (typeof dateStr !== 'string' || !/^\d{4}-\d{2}-\d{2}/.test(dateStr.trim())) return null;
-  const d = new Date(`${dateStr.trim().slice(0, 10)}T00:00:00Z`);
-  if (Number.isNaN(d.getTime())) return null;
-  const day = d.getUTCDay() || 7;
-  d.setUTCDate(d.getUTCDate() + 4 - day);
-  const yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
-  const weekNo = Math.ceil((((d - yearStart) / 86400000) + 1) / 7);
-  return `${d.getUTCFullYear()}-W${String(weekNo).padStart(2, '0')}`;
-}
-
 export function classifyHoldBucket(holdReasons = []) {
   const list = Array.isArray(holdReasons) ? holdReasons : [];
   if (list.some((r) => String(r).startsWith('SOVEREIGN_'))) return 'sovereign_gate';

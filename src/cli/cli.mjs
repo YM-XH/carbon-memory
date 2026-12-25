@@ -305,6 +305,14 @@ export async function runCli(argv, { defaultRoot = process.cwd() } = {}) {
       const status = handlers.handleStatus();
       const integrity = checkIndexIntegrity(indexConn.db, { root, expectedSnapshotId: status.visibility.indexedSnapshotId });
       const assets = runReadOnlyAssetAudit(root, stateConn.db, indexConn.db, { runtimeDir });
+      const radar = scanVaultStructuralAnomalies(stateConn.db, indexConn.db);
+      let lastFinalLearningAt = null;
+      try {
+        const ts = stateConn.db
+          .prepare("SELECT MAX(COALESCE(ended_at, created_at)) AS ts FROM learning_tasks WHERE mode = 'final_learning' AND status = 'completed'")
+          .get()?.ts;
+        lastFinalLearningAt = ts != null ? Number(ts) : null;
+      } catch {}
       const report = {
         ok: ddl.ok && integrity.ok && probe.hasFts5 && assets.missingMainBasisBlobs.length === 0,
         version: CARBON_VERSION,
@@ -318,6 +326,15 @@ export async function runCli(argv, { defaultRoot = process.cwd() } = {}) {
         ddl,
         integrity,
         assets,
+        freshnessAudit: {
+          hasBaseline: radar.hasBaseline,
+          lastFinalLearningAt,
+          deltaChangedCount: radar.delta.changedCount,
+          pressureScore: radar.pressureScore,
+          openStaleFlagsCount: radar.coverageAudit.openStaleFlagsCount,
+          actionableStaleFlagsCount: radar.coverageAudit.actionableStaleFlagsCount,
+          coverageAudit: radar.coverageAudit,
+        },
         visibility: status.visibility,
         entries: status.entries,
         queues: status.queues,

@@ -1,5 +1,6 @@
 import { classifyLocalPrivacyFloor, isEntryAuthorizedForProfile, strictestPrivacy } from '../../core/data-access.mjs';
 import { readCorpusRecordAt } from '../../corpus/session-window.mjs';
+import { parseFrontmatterDocument } from '../../domain/markdown.mjs';
 import { readImmutableArchiveBlob } from '../../domain/snapshot-committer.mjs';
 import { FINAL_PACK_PREFIX, normalizeEvidenceRef, parseJson, parseTagsJson } from './constants.mjs';
 import { loadCanonicalEntryForUpdate, loadEntryAndClaims } from './premises.mjs';
@@ -232,6 +233,17 @@ export function resolveOneEvidenceRef(ref, { indexDb, stateDb, root, recipientPr
       if (root && ref.version) {
         const archived = readImmutableArchiveBlob(root, ref.id, ref.version, { host, runtimeDir });
         if (archived) {
+          let parsed = null;
+          try {
+            parsed = parseFrontmatterDocument(archived, { id: ref.id });
+          } catch {}
+          if (recipientProfile && !isEntryAuthorizedForProfile(recipientProfile, {
+            text: `${parsed?.meta?.title ?? ''}\n${parsed ? parsed.body : archived}`,
+            privacy: parsed?.meta?.privacy ?? 'private',
+            tags: Array.isArray(parsed?.meta?.tags) ? parsed.meta.tags : [],
+          }, { policy, recipient: 'final_learning_evidence' })) {
+            return { ok: false, reason: 'unauthorized_source', space: 'main', id: ref.id };
+          }
           return { ok: true, space: 'main', id: ref.id, version: ref.version, key: `main:${ref.id}@${ref.version}` };
         }
       }

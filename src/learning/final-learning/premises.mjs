@@ -129,25 +129,7 @@ export function collectTransitivePremises(startSeeds, { indexDb = null, root = n
   return [...result.values()];
 }
 
-export function pruneStaleBelongsToRelations(relations, memberships, activeProjectSet = new Set()) {
-  if (!Array.isArray(relations) || relations.length === 0) return [];
-  const memIdSet = new Set(
-    (Array.isArray(memberships) ? memberships : [])
-      .map((m) => String(m?.id ?? m ?? '').trim())
-      .filter(Boolean),
-  );
-  return relations.filter((r) => {
-    if (!r || typeof r !== 'object') return false;
-    if (r.type !== 'belongs_to') return true;
-    const tgt = String(r.target ?? r.targetId ?? '').trim();
-    if (!tgt) return false;
-    if (memIdSet.has(tgt)) return true;
-    if (tgt.startsWith('domain-') || activeProjectSet.has(tgt.toLowerCase())) {
-      return false;
-    }
-    return true;
-  });
-}
+export { pruneStaleBelongsToRelations } from '../../governance/write-invariants.mjs';
 
 // Structural Red Lines Enforcer (v0.16 §7.3, T07 + Scheme C range sovereignty & inheritance fix):
 // Program guards hard structural invariants; Final Learning judges semantic boundary inside those lines!
@@ -162,7 +144,7 @@ function isDynamicProjectSurfaceOnlyOp(existingRow, op) {
   if (op.title !== undefined && String(op.title).trim() !== String(existingRow.title ?? '').trim()) return false;
   if (op.purpose !== undefined && String(op.purpose).trim() !== String(existingRow.purpose ?? '').trim()) return false;
   if (op.projectStatus !== undefined && op.projectStatus !== existingRow.project_status) return false;
-  if (op.memberships !== undefined || op.claims !== undefined || op.tags !== undefined || op.aliases !== undefined || op.applicability !== undefined || op.parameters !== undefined || op.userMaintained !== undefined || op.relations !== undefined || op.basis !== undefined || op.eventAt !== undefined || op.zone !== undefined || op.type !== undefined || op.memType !== undefined || op.ruleKind !== undefined || op.craftKind !== undefined || op.outcome !== undefined) return false;
+  if (op.memberships !== undefined || op.claims !== undefined || op.tags !== undefined || op.aliases !== undefined || op.applicability !== undefined || op.parameters !== undefined || op.userMaintained !== undefined || op.relations !== undefined || op.basis !== undefined || op.eventAt !== undefined || op.historical !== undefined || op.zone !== undefined || op.type !== undefined || op.memType !== undefined || op.ruleKind !== undefined || op.craftKind !== undefined || op.outcome !== undefined) return false;
   return true;
 }
 
@@ -225,6 +207,9 @@ export function validateFinalLearningStructuralRedLines({
       violations.push({ code: 'cannot_alter_original_expression', id: existingRow.id });
     }
     // Range-task sovereignty boundary (Scheme C P0-4): never mutate protected body/title/purpose/claims directly in range tasks!
+    if (isRangeTask && proposedOp.historical !== undefined && Boolean(proposedOp.historical) !== Boolean(existingRow.historical)) {
+      violations.push({ code: 'cannot_retire_protected_in_range_task', id: existingRow.id });
+    }
     if (isRangeTask && proposedOp.action !== 'link_relations' && !isDynamicProjectSurfaceOnlyOp(existingRow, proposedOp)) {
       violations.push({ code: 'cannot_mutate_protected_in_range_task', id: existingRow.id });
     }

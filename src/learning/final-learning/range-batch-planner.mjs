@@ -3,7 +3,9 @@ import { computeEventId } from '../../domain/observations.mjs';
 import { checkOrphanedBasisOnDiscard } from '../../governance/basis-guard.mjs';
 import { normalizeEvidenceRef } from './constants.mjs';
 import { loadEntryAndClaims } from './premises.mjs';
-import { stageCreateOp, stageMergeIntoOp, stageUpdateOp } from './range-op-stagers.mjs';
+import { stageCreateOp } from './create-stager.mjs';
+import { stageMergeIntoOp } from './merge-stager.mjs';
+import { stageUpdateOp } from './update-stager.mjs';
 import { resolveAndRenderRangeBatch } from './range-redirect-renderer.mjs';
 
 // Pre-flight batch conflict & merge-graph validation + topological sort (sources first).
@@ -327,10 +329,15 @@ export function planRangeBatch({
   const orderRes = validateAndOrderRangeBatch(ops, allowedIds);
   if (!orderRes.ok) return orderRes;
 
+  const candidateSubstantiveIds = new Set();
   for (const op of orderRes.orderedOps) {
     if (op?.action === 'merge_into') {
       const res = stageMergeIntoOp(stageCtx, op);
       if (res.abort) return res.abort;
+      const srcId = String(op.sourceId || op.id || '').trim();
+      const tgtId = String(op.targetId || '').trim();
+      if (srcId) candidateSubstantiveIds.add(srcId);
+      if (tgtId) candidateSubstantiveIds.add(tgtId);
       continue;
     }
     const tid = String(op?.id ?? '').trim();
@@ -338,10 +345,14 @@ export function planRangeBatch({
     if (op.action === 'create') {
       const res = stageCreateOp(stageCtx, op, tid);
       if (res.abort) return res.abort;
+      candidateSubstantiveIds.add(tid);
       continue;
     }
     const res = stageUpdateOp(stageCtx, op, tid);
     if (res.abort) return res.abort;
+    if (op.action !== 'link_relations') {
+      candidateSubstantiveIds.add(tid);
+    }
   }
 
   const orphanRes = validateAcceptedDiscardOrphans({
@@ -384,6 +395,10 @@ export function planRangeBatch({
     host,
     runtimeDir,
   });
+  const untouchedRedirectIds = rendered.untouchedRedirects.map((u) => u.id);
+  const untouchedSet = new Set(untouchedRedirectIds);
+  const survivingMutatedSet = new Set([...pendingDocs.keys(), ...deletedEntries.keys()]);
+  const explicitlyAddressedIds = [...candidateSubstantiveIds].filter((id) => survivingMutatedSet.has(id) && !untouchedSet.has(id));
 
   return {
     ok: true,
@@ -394,5 +409,9 @@ export function planRangeBatch({
     expectedVersions: rendered.expectedVersions,
     expectedAbsentIds: rendered.expectedAbsentIds,
     recheckTriggers: rendered.recheckTriggers,
+    committedVersions: rendered.committedVersions,
+    deletedIds: rendered.deletedIds,
+    explicitlyAddressedIds,
+    untouchedRedirectIds,
   };
 }

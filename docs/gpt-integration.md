@@ -1,4 +1,4 @@
-# 本地 AI 客户端接入指南 · v1.0.0-beta.1
+# 本地 AI 客户端接入指南 · v1.0.0-beta.4
 
 各客户端在本机通过单文件入口 [ym-memory.mjs](../ym-memory.mjs) 启动 stdio MCP 与会话生命周期 Hook，共享同一份 Tier 0/1 权威 Markdown 记忆库（`memory/`、`skills/`、`config/`）与本机 `.ym-runtime/` 双 SQLite 运行时。
 

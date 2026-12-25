@@ -1,6 +1,28 @@
 import { classifyLocalPrivacyFloor, isEntryAuthorizedForProfile } from '../../../core/data-access.mjs';
 import { collectFinalLearningCaseMaterials } from '../../../learning/final-learning.mjs';
+import { filterSearchResultForProfile } from '../../../learning/learner/access-filter.mjs';
 import { parseJsonSafe, sanitizeError } from '../shared.mjs';
+
+export function isFullBodyRangeCovered(intervals, total) {
+  if (!Number.isFinite(total) || total < 0 || !Array.isArray(intervals) || intervals.length === 0) return false;
+  if (total === 0) return intervals.some(([s, e]) => Number.isFinite(s) && Number.isFinite(e) && s <= 0 && e >= 0);
+  const valid = intervals
+    .filter((iv) => Array.isArray(iv) && Number.isFinite(iv[0]) && Number.isFinite(iv[1]) && iv[1] > iv[0])
+    .map(([s, e]) => [Math.max(0, s), Math.min(total, e)])
+    .sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  if (valid.length === 0) return false;
+  let [curStart, curEnd] = valid[0];
+  if (curStart > 0) return false;
+  for (let i = 1; i < valid.length; i++) {
+    const [s, e] = valid[i];
+    if (s <= curEnd) {
+      if (e > curEnd) curEnd = e;
+    } else {
+      break;
+    }
+  }
+  return curStart <= 0 && curEnd >= total;
+}
 
 export function collectFinalLearningDataAccessMaterials({
   subtask,
@@ -52,6 +74,17 @@ export function collectFinalLearningDataAccessMaterials({
         }),
       });
     }
+    for (const sf of pack.dynamicPayload?.anomalies?.staleFlags ?? []) {
+      if (!sf?.entryId) continue;
+      dataAccessMaterials.push({
+        id: `stale_flag:${sf.entryId}`,
+        privacyFloor: classifyLocalPrivacyFloor({
+          text: `${sf.title ?? ''}\n${sf.latestDetail ?? ''}`,
+          privacy: effPolicy?.privacy?.defaultCorpusPrivacy ?? 'private',
+          policy: effPolicy,
+        }),
+      });
+    }
   } else {
     for (const t of pack.scopeTargets ?? []) {
       dataAccessMaterials.push({
@@ -79,6 +112,7 @@ export function executeFinalLearningReadOnlyTool({
   readEntryIdsSeen,
   dataAccessMaterials,
   deliveredEvidenceKeys,
+  deliveredBodyRanges = null,
 }) {
   const tcName = tc.function?.name ?? tc.name;
   const rawTcArgs = tc.function?.arguments ?? tc.arguments ?? {};
@@ -120,18 +154,13 @@ export function executeFinalLearningReadOnlyTool({
       resultObj = safeCat;
     } else if (tcName === 'memory_search') {
       const rawSrch = wh.handleSearch({ ...(args ?? {}), task: flTaskId, maxTokens: 1600, _searchProfile: 'learning' });
-      const items = Array.isArray(rawSrch?.items) ? rawSrch.items.filter((it) => {
-        const meta = (it?.privacy && Array.isArray(it?.tags))
-          ? { privacy: it.privacy, tags: it.tags }
-          : lookupFlPriv(it?.space || 'main', it?.id);
-        return isEntryAuthorizedForProfile(profile, {
-          text: `${it?.title ?? ''}\n${it?.snippet ?? ''}`,
-          privacy: meta.privacy,
-          sensitivity: it?.sensitivity ?? null,
-          tags: meta.tags,
-        }, { policy: effPolicy, recipient: 'final_learning' });
-      }) : [];
-      resultObj = { ...rawSrch, items };
+      resultObj = filterSearchResultForProfile(rawSrch, {
+        indexDb,
+        profile,
+        policy: effPolicy,
+        recipient: 'final_learning',
+        outboundMaterials: dataAccessMaterials,
+      });
     } else if (tcName === 'memory_read') {
       const reqItems = Array.isArray(args?.items) ? args.items : [];
       if (subtask === 'vault_atlas_synthesis' && readEntryIdsSeen.size >= maxReadEntries) {
@@ -172,6 +201,29 @@ export function executeFinalLearningReadOnlyTool({
           if (it.space && it.id) {
             deliveredEvidenceKeys.add(`${it.space}:${it.id}`);
             if (it.version) deliveredEvidenceKeys.add(`${it.space}:${it.id}@${it.version}`);
+            if (
+              it.space === 'main' &&
+              it.version &&
+              (!it.section || it.section === 'body') &&
+              (!it.part || it.part === 'body') &&
+              it.range &&
+              Number.isFinite(it.range.start) &&
+              Number.isFinite(it.range.end) &&
+              Number.isFinite(it.range.total)
+            ) {
+              const rangeKey = `main:${it.id}@${it.version}`;
+              if (deliveredBodyRanges instanceof Map) {
+                const prev = deliveredBodyRanges.get(rangeKey) ?? { total: it.range.total, intervals: [] };
+                prev.total = it.range.total;
+                prev.intervals.push([it.range.start, it.range.end]);
+                deliveredBodyRanges.set(rangeKey, prev);
+                if (isFullBodyRangeCovered(prev.intervals, prev.total)) {
+                  deliveredEvidenceKeys.add(`full_body:${rangeKey}`);
+                }
+              } else if (isFullBodyRangeCovered([[it.range.start, it.range.end]], it.range.total)) {
+                deliveredEvidenceKeys.add(`full_body:${rangeKey}`);
+              }
+            }
           }
           if (it.section !== 'task_context') {
             const compactItem = { ...it };

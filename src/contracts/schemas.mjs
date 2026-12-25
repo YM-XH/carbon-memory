@@ -67,6 +67,7 @@ const filterSchema = {
     verification: { type: 'array', items: { type: 'string', enum: ['verified', 'to_verify', 'not_applicable', 'unknown'] }, maxItems: 4 },
     within: { oneOf: [{ type: 'string', maxLength: 160 }, { type: 'array', items: { type: 'string', maxLength: 160 }, maxItems: 8 }] },
     includeHistory: { type: 'boolean' },
+    includeHistorical: { type: 'boolean' },
   },
   additionalProperties: false,
 };
@@ -241,6 +242,7 @@ export const CORE_WORK_TOOL_SCHEMAS = [
         openQuestions: { type: 'array', items: { type: 'string', maxLength: 400 }, maxItems: 20, description: '活跃焦点 / 待决问题列表（字符串数组，支持并行耦合点与螺旋回访；cognition:project 名片优先使用此字段）。' },
         privacy: { type: 'string', enum: ['private', 'framework', 'dual'] },
         eventAt: { type: 'string', maxLength: 64 },
+        historical: { type: 'boolean', description: '可选：标记为历史追溯态（仅 form="memory" 允许，cognition 禁止）。' },
         outcome: { type: 'string', enum: ['success', 'failure', 'partial', 'unknown'] },
         currentStage: { type: 'string', maxLength: 400, description: 'cognition:project 的当前基线 / 态势摘要（已立住的成果与整体水位，非单向线性阶段）。' },
         nextStep: { type: 'string', maxLength: 400, description: '兼容旧字段（已由 openQuestions 活跃焦点替代；传空字符串可清空历史残留）。' },
@@ -327,7 +329,7 @@ export const CORE_WORK_TOOL_SCHEMAS = [
   {
     name: 'memory_retrieval_feedback',
     title: '提交检索质量与漏召回反馈',
-    description: '记录检索偏题、漏召回、摘录不佳或过时问题（与知识正确性反馈严格分离）；issue="missing" 附目标 ref 将进入旁路口语别名晋升队列。',
+    description: '记录检索偏题、漏召回、摘录不佳或轻量过时线索（与知识正确性反馈严格分离；不改正式库、不封禁条目）。issue="stale" 支持直接传永久条目 id（无需先搜索拿 lookupId）静默举旗并汇入最终学习统一核查；issue="missing" 附目标 ref 将进入旁路口语别名晋升队列。',
     annotations: localWrite,
     inputSchema: {
       type: 'object',
@@ -335,11 +337,12 @@ export const CORE_WORK_TOOL_SCHEMAS = [
         task: { type: 'string', maxLength: 160 },
         lookupId: { type: 'string', maxLength: 128 },
         ref: { type: 'string', maxLength: 64 },
+        id: { type: 'string', maxLength: 160, description: '目标永久条目 ID（issue="stale" 时可直接传，无需先搜索拿 lookupId）。' },
         query: { type: 'string', maxLength: 600 },
         issue: { type: 'string', enum: ['irrelevant', 'missing', 'poor_excerpt', 'wrong_scope', 'stale', 'helpful'] },
         detail: { type: 'string', maxLength: 2000 },
       },
-      required: ['task', 'lookupId', 'issue', 'detail'],
+      required: ['task', 'issue', 'detail'],
       additionalProperties: false,
     },
   },

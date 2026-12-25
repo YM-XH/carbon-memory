@@ -407,15 +407,19 @@ CREATE TABLE IF NOT EXISTS access_cursors (
   created_at INTEGER NOT NULL
 );
 
--- 24. 检索偏差反馈表
+-- 24. 检索偏差与轻量过时线索反馈表
 CREATE TABLE IF NOT EXISTS retrieval_feedback (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   task_id TEXT NOT NULL,
   lookup_id TEXT NOT NULL,
   short_ref TEXT,
+  entry_id TEXT,
   query_text TEXT,
   issue TEXT NOT NULL,
   detail TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'open',
+  resolved_at INTEGER,
+  resolved_by TEXT,
   promoted_to_aliases INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL
 );

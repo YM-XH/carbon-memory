@@ -2,8 +2,8 @@ import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 
-export const CARBON_VERSION = '1.0.0-beta.3';
-export const PROTOCOL_VERSION = 'ym-memory/1.0.0-beta.3';
+export const CARBON_VERSION = '1.0.0-beta.4';
+export const PROTOCOL_VERSION = 'ym-memory/1.0.0-beta.4';
 export const INDEX_SCHEMA_VERSION = 3;
 export const MIN_WRITER_VERSION = '0.16.0';
 export const TOKENIZER_VERSION = 'carbon-tok-v2';

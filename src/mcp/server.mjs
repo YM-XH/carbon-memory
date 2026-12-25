@@ -488,7 +488,7 @@ export async function startMcpServer({
               name: 'ym-memory',
               version: CARBON_VERSION,
             },
-            instructions: `${PROTOCOL_VERSION}。以本次 tools/list 输入定义为准。按需自主查阅：浏览目录与图关系用 memory_catalog；检索用 memory_search（支持参数语义匹配与 source="corpus"，遇 conditionMatch="conflict" 或 canApply=false 不得直接套用）；精确阅读与项目接续用 memory_read（支持 section="task_context"、claim 与 provenance/history）。写入边界：memory_remember（action: create|update|deactivate|release_protection）与 memory_feedback 仅在用户明确要求维护或纠错记忆时按指定范围即时执行；日常工作积累由后台增量学习自动吸收，无需主动记账或维护 work_progress。检索偏差用 memory_retrieval_feedback。`,
+            instructions: `${PROTOCOL_VERSION}。以本次 tools/list 输入定义为准。按需自主查阅：浏览目录与图关系用 memory_catalog；检索用 memory_search（支持参数语义匹配与 source="corpus"，遇 conditionMatch="conflict" 或 canApply=false 不得直接套用）；精确阅读与项目接续用 memory_read（支持 section="task_context"、claim 与 provenance/history）。写入边界：memory_remember（action: create|update|deactivate|release_protection）与 memory_feedback 仅在用户明确要求维护或纠错记忆时按指定范围即时执行；日常工作积累由后台增量学习自动吸收，无需主动记账或维护 work_progress。检索偏差或发现记忆过时时可用 memory_retrieval_feedback（issue="stale" 支持直接传 id 静默举旗，不改正式库）。`,
           },
         });
         return;

@@ -12,7 +12,7 @@ import {
   entryMatchesFinalScope,
   saveDistillationFingerprint,
 } from '../../governance/evidence-lineage.mjs';
-import { collectActiveEntryVersionsMap, saveFinalLearningBaseline } from '../final-radar.mjs';
+import { readFinalLearningBaseline, saveFinalLearningBaseline } from '../final-radar.mjs';
 import { adjudicateCases, groupCasesBySharedTargets, markCaseNeedsRematerialize } from './adjudication.mjs';
 import { FINAL_PACK_PREFIX, parseJson, RAW_CONTROL_CHAR_RE } from './constants.mjs';
 import { collectFinalLearningCaseMaterials } from './evidence-materials.mjs';
@@ -61,10 +61,69 @@ export function settleFinalLearningPack({
       if (priorRcpt.payload_hash !== payloadHash) {
         return { ok: false, code: 'REQUEST_PAYLOAD_CONFLICT', requestId: reqId };
       }
-      return { ok: true, idempotentReplay: true, settled: true, packId, receiptId: priorRcpt.receipt_id, commitId: priorRcpt.commit_id, subtask: manifest.subtask };
+      const priorRes = parseJson(priorRcpt.results_json, {});
+      const priorBlockedOps = Array.isArray(priorRes?.blockedOps) ? priorRes.blockedOps : [];
+      const priorPartial = priorRes?.outcome === 'partial' || priorBlockedOps.length > 0;
+      const priorOutcome = priorRes?.outcome ?? (priorPartial ? 'partial' : 'applied');
+      const priorCommitted = Array.isArray(priorRes?.committed) ? priorRes.committed : [];
+      return {
+        ok: true,
+        idempotentReplay: true,
+        settled: !priorPartial,
+        ...(priorPartial ? { partial: true, blockedOps: priorBlockedOps } : {}),
+        packId,
+        subtask: manifest.subtask,
+        outcome: priorOutcome,
+        receiptId: priorRcpt.receipt_id,
+        commitId: priorRcpt.commit_id,
+        committed: priorCommitted,
+        ...(priorRes?.coverageSummary ? { coverageSummary: priorRes.coverageSummary } : {}),
+      };
     }
     const ops = Array.isArray(parsed.operations) ? parsed.operations : [];
     const escalations = Array.isArray(parsed.escalations) ? parsed.escalations : [];
+    const staleFlagResolutions = Array.isArray(parsed.staleFlagResolutions) ? parsed.staleFlagResolutions : [];
+    const runtimeDeliveredSet = new Set(Array.isArray(deliveredEvidenceKeys) ? deliveredEvidenceKeys : (deliveredEvidenceKeys instanceof Set ? [...deliveredEvidenceKeys] : []));
+    const manifestDeliveredSet = new Set(Array.isArray(manifest.deliveredEvidenceKeys) ? manifest.deliveredEvidenceKeys : []);
+    for (const sfr of staleFlagResolutions) {
+      const eid = String(sfr?.entryId ?? '').trim();
+      const resKind = String(sfr?.resolution ?? '').trim();
+      if (!eid || !['applied', 'escalated', 'dismissed'].includes(resKind)) {
+        return { ok: false, code: 'INVALID_PACK_SUBMISSION', message: 'staleFlagResolutions 项须含非空 entryId 与合法 resolution（applied|escalated|dismissed）。' };
+      }
+      if (resKind === 'dismissed') {
+        const liveRow = indexDb?.prepare(
+          "SELECT version FROM entries WHERE space = 'main' AND id = ? AND lifecycle = 'active' ORDER BY publication = 'published' DESC LIMIT 1",
+        ).get(eid);
+        const expectedVer = manifest.targetVersions?.[eid] ?? null;
+        if (expectedVer && (!liveRow || liveRow.version !== expectedVer)) {
+          return {
+            ok: false,
+            code: 'STALE_TARGET_VERSION',
+            entryId: eid,
+            expectedVersion: expectedVer,
+            actualVersion: liveRow?.version ?? null,
+            message: `目标条目 "${eid}" 在核查期间已发生版本变更，禁止基于旧版本驳回过时标记。`,
+          };
+        }
+        const exactVer = liveRow?.version ?? expectedVer;
+        const exactFullKey = exactVer ? `full_body:main:${eid}@${exactVer}` : null;
+        const fullDelivered = manifest.subtask === 'vault_atlas_synthesis'
+          ? Boolean(exactFullKey && runtimeDeliveredSet.has(exactFullKey))
+          : Boolean(
+              (exactFullKey && runtimeDeliveredSet.has(exactFullKey))
+              || (exactVer && manifestDeliveredSet.has(`main:${eid}@${exactVer}`)),
+            );
+        if (!fullDelivered) {
+          return {
+            ok: false,
+            code: 'STALE_FLAG_DISMISS_UNREAD',
+            entryId: eid,
+            message: `驳回条目 "${eid}" 的 stale 过时旗标前必须先通过 memory_read 完整读取现行版本全文。`,
+          };
+        }
+      }
+    }
     const outcome = String(parsed.outcome ?? ((ops.length > 0 || escalations.length > 0) ? 'applied' : 'no_change'));
     if (!['applied', 'no_change', 'insufficient_evidence'].includes(outcome)) {
       return { ok: false, code: 'INVALID_RANGE_OUTCOME', outcome };
@@ -115,7 +174,10 @@ export function settleFinalLearningPack({
     });
     if (!plan.ok) return plan;
 
-    const { blockedOps, aliasUpdates, companionEvents, snapshotOps, expectedVersions, expectedAbsentIds, recheckTriggers } = plan;
+    const {
+      blockedOps, aliasUpdates, companionEvents, snapshotOps, expectedVersions, expectedAbsentIds, recheckTriggers,
+      committedVersions = {}, deletedIds = [], explicitlyAddressedIds = [],
+    } = plan;
 
     let commitResult = null;
     if (snapshotOps.length > 0 || companionEvents.length > 0) {
@@ -143,10 +205,120 @@ export function settleFinalLearningPack({
     const finalStatus = isPartial ? 'partial' : 'settled';
     const committedIds = snapshotOps.map((o) => o.id);
     const receiptId = `rcpt-fl-${sha256Canonical([reqId, payloadHash]).slice(0, 16)}`;
+
+    // Exact stale-flag resolution strictly scoped to frozen evidence snapshots & substantive actions
+    const committedIdSet = new Set([...committedIds, ...deletedIds]);
+    const addressedIdSet = new Set(explicitlyAddressedIds);
+    const escalatedIdSet = new Set(
+      companionEvents.flatMap((e) => (Array.isArray(e.targetIds) && e.targetIds.length ? e.targetIds : (e.id ? [e.id] : []))),
+    );
+    const dismissedIdSet = new Set(
+      staleFlagResolutions.filter((r) => r?.resolution === 'dismissed').map((r) => String(r.entryId).trim()),
+    );
+    let staleFlagsResolved = 0;
+    let staleFlagsDismissed = 0;
+    let staleFlagsDeferredByNewEvidence = 0;
+    const manifestSnapMap = manifest.openStaleFlagsByEntry && typeof manifest.openStaleFlagsByEntry === 'object'
+      ? manifest.openStaleFlagsByEntry
+      : null;
+    const manifestFlagMap = manifest.openStaleFlagIdsByEntry && typeof manifest.openStaleFlagIdsByEntry === 'object'
+      ? manifest.openStaleFlagIdsByEntry
+      : {};
+    const entryKeys = manifestSnapMap ? Object.keys(manifestSnapMap) : Object.keys(manifestFlagMap);
+    for (const eid of entryKeys) {
+      let nextFlagStatus = null;
+      if (addressedIdSet.has(eid) || escalatedIdSet.has(eid)) nextFlagStatus = 'resolved';
+      else if (dismissedIdSet.has(eid)) nextFlagStatus = 'dismissed';
+      if (!nextFlagStatus) continue;
+      if (manifestSnapMap) {
+        const snaps = Array.isArray(manifestSnapMap[eid]) ? manifestSnapMap[eid] : [];
+        let entryResolved = false;
+        let entryDismissed = false;
+        for (const snap of snaps) {
+          const fid = Number(snap?.id);
+          if (!Number.isInteger(fid) || fid <= 0) continue;
+          try {
+            const live = stateDb.prepare('SELECT id, detail, status, created_at FROM retrieval_feedback WHERE id = ?').get(fid);
+            if (!live || live.status !== 'open') continue;
+            const liveDetail = String(live.detail ?? '');
+            const snapDetail = String(snap.detail ?? '');
+            const liveTs = Number(live.created_at ?? 0);
+            const snapTs = Number(snap.createdAt ?? 0);
+            const sameEvidence = liveDetail === snapDetail && liveTs === snapTs;
+            if (sameEvidence) {
+              const upd = stateDb.prepare(
+                "UPDATE retrieval_feedback SET status = ?, resolved_at = ?, resolved_by = ? WHERE id = ? AND status = 'open' AND detail = ? AND created_at = ?",
+              ).run(nextFlagStatus, now, receiptId, fid, liveDetail, liveTs);
+              if (Number(upd?.changes ?? 0) > 0) {
+                if (nextFlagStatus === 'resolved') entryResolved = true;
+                else entryDismissed = true;
+              }
+            } else {
+              // Concurrent new evidence appended after pack export -> NEVER close! Preserve open & strip handled prefix when exact.
+              if (snapDetail && liveDetail.startsWith(`${snapDetail}\n---\n`)) {
+                const remainingDetail = liveDetail.slice(snapDetail.length + 5).trim();
+                if (remainingDetail) {
+                  stateDb.prepare(
+                    "UPDATE retrieval_feedback SET detail = ? WHERE id = ? AND status = 'open' AND detail = ? AND created_at = ?",
+                  ).run(remainingDetail, fid, liveDetail, liveTs);
+                }
+              }
+              staleFlagsDeferredByNewEvidence += 1;
+            }
+          } catch {}
+        }
+        if (entryResolved) staleFlagsResolved += 1;
+        else if (entryDismissed) staleFlagsDismissed += 1;
+      } else {
+        const ids = Array.isArray(manifestFlagMap[eid]) ? manifestFlagMap[eid].map(Number).filter((n) => Number.isInteger(n) && n > 0) : [];
+        if (ids.length === 0) continue;
+        const ph = ids.map(() => '?').join(',');
+        try {
+          const upd = stateDb.prepare(
+            `UPDATE retrieval_feedback SET status = ?, resolved_at = ?, resolved_by = ? WHERE id IN (${ph}) AND status = 'open'`,
+          ).run(nextFlagStatus, now, receiptId, ...ids);
+          if (Number(upd?.changes ?? 0) > 0) {
+            if (nextFlagStatus === 'resolved') staleFlagsResolved += 1;
+            else staleFlagsDismissed += 1;
+          }
+        } catch {}
+      }
+    }
+
+    const readEntryIds = new Set();
+    for (const k of runtimeDeliveredSet) {
+      if (typeof k !== 'string') continue;
+      const norm = k.startsWith('full_body:') ? k.slice('full_body:'.length) : k;
+      if (!norm.startsWith('main:')) continue;
+      const rawId = norm.slice(5).split('@')[0].trim();
+      if (rawId) readEntryIds.add(rawId);
+    }
+    const historicalRetiredCount = ops.filter((op) => op?.historical === true && addressedIdSet.has(String(op?.id ?? '').trim())).length;
+    let staleFlagsRemainingOpen = 0;
+    try {
+      staleFlagsRemainingOpen = Number(
+        stateDb.prepare("SELECT COUNT(DISTINCT entry_id) AS c FROM retrieval_feedback WHERE issue = 'stale' AND status = 'open' AND entry_id IS NOT NULL AND entry_id != ''").get()?.c ?? 0,
+      );
+    } catch {}
+    const auditBase = manifest.coverageAudit ?? {};
+    const coverageSummary = {
+      totalActivePublished: Number(auditBase.totalActivePublished ?? manifest.totalInScope ?? 0),
+      atlasEntryCount: manifest.subtask === 'vault_atlas_synthesis' ? Number(manifest.scope?.entryCount ?? manifest.totalInScope ?? 0) : Number(manifest.totalInScope ?? 0),
+      readEntriesCount: readEntryIds.size,
+      historicalRetiredCount,
+      staleFlagsResolved,
+      staleFlagsDismissed,
+      staleFlagsDeferredByNewEvidence,
+      staleFlagsRemainingOpen,
+      escalationsCreated: companionEvents.length,
+      skippedByProtectionOrParked: Number(auditBase.userMaintainedCount ?? 0) + Number(auditBase.parkedProjectEntriesCount ?? 0),
+      excludedByDataAccessCount: Number(auditBase.excludedByDataAccessCount ?? 0),
+    };
+
     stateDb.prepare(`
       INSERT OR IGNORE INTO learning_receipts (receipt_id, request_id, payload_hash, run_id, task_id, commit_id, results_json, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(receiptId, reqId, payloadHash, manifest.runId ?? null, manifest.taskId ?? `pack:${packId}`, commitResult?.commitId ?? null, JSON.stringify({ subtask: manifest.subtask, outcome: finalOutcome, summary: parsed.summary ?? '', committed: committedIds, escalationsCreated: companionEvents.length, ...(blockedOps.length ? { blockedOps } : {}) }), now);
+    `).run(receiptId, reqId, payloadHash, manifest.runId ?? null, manifest.taskId ?? `pack:${packId}`, commitResult?.commitId ?? null, JSON.stringify({ subtask: manifest.subtask, outcome: finalOutcome, summary: parsed.summary ?? '', committed: committedIds, escalationsCreated: companionEvents.length, coverageSummary, ...(blockedOps.length ? { blockedOps } : {}) }), now);
 
     for (const rt of recheckTriggers) {
       try { enqueueDownstreamRecheck(stateDb, indexDb, { originCommitId: commitResult?.commitId ?? reqId, ...rt, now }); } catch {}
@@ -154,24 +326,61 @@ export function settleFinalLearningPack({
     // P0-5: NEVER advance scope fingerprint when pack was truncated!
     if (!isPartial && manifest.subtask === 'vault_atlas_synthesis') {
       try {
-        saveFinalLearningBaseline(stateDb, { entryVersions: collectActiveEntryVersionsMap(indexDb), now });
+        const prevBaseline = readFinalLearningBaseline(stateDb)?.entryVersions ?? {};
+        const nextEntryVersions = { ...prevBaseline };
+        if (!manifest.recipientProfileId && indexDb) {
+          const liveIds = new Set(
+            indexDb.prepare("SELECT id FROM entries WHERE space = 'main' AND lifecycle = 'active' AND publication = 'published'")
+              .all().map((r) => r.id),
+          );
+          for (const id of Object.keys(nextEntryVersions)) {
+            if (!Object.hasOwn(manifest.targetVersions ?? {}, id) && !liveIds.has(id)) {
+              delete nextEntryVersions[id];
+            }
+          }
+        }
+        for (const [id, ver] of Object.entries(manifest.targetVersions ?? {})) {
+          nextEntryVersions[id] = String(ver ?? '');
+        }
+        for (const delId of deletedIds) {
+          delete nextEntryVersions[delId];
+        }
+        for (const [id, ver] of Object.entries(committedVersions)) {
+          nextEntryVersions[id] = String(ver ?? '');
+        }
+        saveFinalLearningBaseline(stateDb, { entryVersions: nextEntryVersions, now });
       } catch {}
     } else if (!isPartial && !manifest.truncated && (manifest.subtask === 'domain_distillation' || manifest.subtask === 'cross_period_synthesis') && (manifest.inputFingerprint || committedIds.length > 0)) {
       try {
         const fpScope = manifest.scope?.domain || manifest.scope?.project || 'global';
         const fpEpoch = DISTILLATION_SCHEMA_VERSION;
-        const nextFp = committedIds.length > 0
-          ? computeDistillationFingerprint(indexDb, { scope: fpScope, subtask: manifest.subtask, policyEpoch: fpEpoch })
-          : manifest.inputFingerprint;
+        const deletedSet = new Set(deletedIds);
         const scopedVers = {};
-        if (fpScope !== 'global') {
+        for (const [id, ver] of Object.entries(manifest.targetVersions ?? {})) {
+          if (!deletedSet.has(id)) scopedVers[id] = String(ver ?? '');
+        }
+        let allLiveScoped = [];
+        if (indexDb) {
           const allAct = indexDb.prepare("SELECT id, version, knowledge_kind, memberships_json, tags_json FROM entries WHERE space = 'main' AND lifecycle = 'active' AND publication = 'published'").all();
-          for (const e of allAct) {
-            if (entryMatchesFinalScope(e, { scope: fpScope, subtask: manifest.subtask })) {
-              scopedVers[e.id] = String(e.version ?? '');
-            }
+          allLiveScoped = fpScope === 'global'
+            ? allAct
+            : allAct.filter((e) => entryMatchesFinalScope(e, { scope: fpScope, subtask: manifest.subtask }));
+          const liveScopedIdSet = new Set(allLiveScoped.map((e) => e.id));
+          for (const [id, ver] of Object.entries(committedVersions)) {
+            if (liveScopedIdSet.has(id)) scopedVers[id] = String(ver ?? '');
+            else delete scopedVers[id];
+          }
+        } else {
+          for (const [id, ver] of Object.entries(committedVersions)) {
+            scopedVers[id] = String(ver ?? '');
           }
         }
+        const hasUnseenConcurrentChange = allLiveScoped.some(
+          (row) => !Object.hasOwn(scopedVers, row.id) || scopedVers[row.id] !== String(row.version ?? ''),
+        );
+        const nextFp = (committedIds.length > 0 && !hasUnseenConcurrentChange)
+          ? computeDistillationFingerprint(indexDb, { scope: fpScope, subtask: manifest.subtask, policyEpoch: fpEpoch })
+          : manifest.inputFingerprint;
         saveDistillationFingerprint(stateDb, {
           scope: fpScope,
           subtask: manifest.subtask,
@@ -209,6 +418,7 @@ export function settleFinalLearningPack({
       receiptId,
       commitId: commitResult?.commitId ?? null,
       committed: committedIds,
+      coverageSummary,
     };
   }
 

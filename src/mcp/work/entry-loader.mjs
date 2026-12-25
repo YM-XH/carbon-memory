@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { statSafe } from '../../core/fs-atomic.mjs';
+import { parseFrontmatterDocument } from '../../domain/markdown.mjs';
 import { readImmutableArchiveBlob } from '../../domain/snapshot-committer.mjs';
 
 export const PENDING_SESSION_OPS = Symbol('ym.pendingSessionOps');
@@ -188,26 +189,35 @@ export function loadEntryWithClaims(root, indexDb, overlay, space, id, version) 
   if (version) {
     const blob = readImmutableArchiveBlob(root, id, version);
     if (blob !== null) {
+      let parsed = null;
+      try {
+        parsed = parseFrontmatterDocument(blob, { id });
+      } catch {}
+      const meta = parsed?.meta ?? {};
       return {
         entry: {
           space,
           id,
           version,
           publication: 'archived',
-          form: 'memory',
-          memType: 'knowledge',
+          form: meta.form ?? 'memory',
+          memType: meta.type ?? meta.memType ?? 'knowledge',
+          cognitionKind: meta.cognitionKind ?? null,
+          knowledgeKind: meta.knowledgeKind ?? null,
+          zone: meta.zone ?? null,
+          privacy: meta.privacy ?? 'private',
           verification: 'unknown',
           lifecycle: 'archived',
-          title: id,
-          purpose: '',
-          body: blob,
-          tags: [],
-          aliases: [],
-          memberships: [],
-          basis: [],
-          provenance: {},
+          title: meta.title ?? id,
+          purpose: meta.purpose ?? '',
+          body: parsed ? parsed.body : blob,
+          tags: meta.tags ?? [],
+          aliases: meta.aliases ?? [],
+          memberships: meta.memberships ?? [],
+          basis: meta.basis ?? [],
+          provenance: meta.provenance ?? {},
         },
-        claims: [],
+        claims: parsed?.claims ?? [],
       };
     }
   }

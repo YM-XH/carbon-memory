@@ -614,7 +614,7 @@ export function searchMemory({
       const targetDomains = detectQueryTargetDomains(query, conditions, filter, domainRegistry);
       const domainDesc = targetDomains.size > 0 ? collectCognitionDescendants(indexDb, [...targetDomains]) : null;
 
-      let memoryResult = { items: [], layers: { formalIds: [], ideaIds: [], historicalIds: [] }, recallTier: 'zero', targetDomains: [...targetDomains], totalCandidates: 0 };
+      let memoryResult = { items: [], historicalItems: [], layers: { formalIds: [], ideaIds: [], historicalIds: [] }, recallTier: 'zero', targetDomains: [...targetDomains], totalCandidates: 0 };
       if (source === 'memory' || source === 'all') {
         const precomputedReq = extractRequestedParameters(query, conditions);
         const sharedCaches = {
@@ -886,9 +886,10 @@ export function searchMemory({
           : memoryResult.recallTier;
 
       // Batch-attach pending escalations (pending_final / awaiting_user) without blocking valid entries (Spec v0.16 §4.3)
-      const enrichedItems = (() => {
-        const ids = [...new Set((memoryResult.items ?? []).map((it) => it?.id).filter(Boolean))];
-        if (ids.length === 0) return memoryResult.items;
+      const enrichPendingEscalations = (list) => {
+        const itemsList = Array.isArray(list) ? list : [];
+        const ids = [...new Set(itemsList.map((it) => it?.id).filter(Boolean))];
+        if (ids.length === 0) return itemsList;
         const byId = new Map();
         try {
           const rows = indexDb.prepare(`
@@ -914,7 +915,7 @@ export function searchMemory({
             }
           }
         } catch {}
-        return memoryResult.items.map((it) => {
+        return itemsList.map((it) => {
           const pending = byId.get(it.id) ?? [];
           return {
             ...it,
@@ -922,7 +923,9 @@ export function searchMemory({
             ...(pending.length > 0 ? { pendingEscalations: pending } : {}),
           };
         });
-      })();
+      };
+      const enrichedItems = enrichPendingEscalations(memoryResult.items);
+      const enrichedHistoricalItems = enrichPendingEscalations(memoryResult.historicalItems);
 
       return {
         lookupId,
@@ -930,6 +933,7 @@ export function searchMemory({
         feedbackEpoch: visibility.feedback_epoch,
         recallTier: effectiveRecallTier,
         items: enrichedItems,
+        ...(enrichedHistoricalItems.length > 0 ? { historicalItems: enrichedHistoricalItems } : {}),
         layers: memoryResult.layers ?? { formalIds: [], ideaIds: [], historicalIds: [] },
         candidateItems: memoryResult.candidateItems ?? [],
         corpusItems,
@@ -940,10 +944,8 @@ export function searchMemory({
       host,
       runtimeDir,
       testHookAfterExecute,
-      onVolatile: (resp) => ({
-        ...resp,
-        volatile: true,
-        items: resp.items.map((it) => ({
+      onVolatile: (resp) => {
+        const degradeItem = (it) => ({
           ...it,
           useState: it.useState === 'effective' ? 'needs_conditions' : it.useState,
           canApply: false,
@@ -951,8 +953,14 @@ export function searchMemory({
             ...(it.restrictions ?? []),
             { code: 'concurrent_mutation', state: 'needs_conditions', message: '检测到并发状态变更，保守暂停直接采用，请重新核对。' },
           ],
-        })),
-      }),
+        });
+        return {
+          ...resp,
+          volatile: true,
+          items: resp.items.map(degradeItem),
+          ...(Array.isArray(resp.historicalItems) ? { historicalItems: resp.historicalItems.map(degradeItem) } : {}),
+        };
+      },
     },
   );
 
